@@ -1,0 +1,274 @@
+//! Work-unit planning (design §5).
+//!
+//! Inside a library call: fidelity. Between calls: control. The planner sizes
+//! the gaps: candidates are grouped by top-level subtree; a subtree untouched
+//! by rules and with no quiet-window stragglers becomes a directory unit (the
+//! library walks it, preserving even parent-dir mtimes); everything else is
+//! dispatched as explicit file batches.
+
+use crate::catalog::CandidateFile;
+use crate::rules::EffectiveRules;
+use crate::scanner::abs_path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const FILE_BATCH_SIZE: usize = 1000;
+/// Directory units above this many known files are split into file batches so
+/// pause/cancel latency stays bounded.
+pub const DIR_UNIT_MAX_FILES: usize = 50_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkUnit {
+    /// Fully-included subtree: pass the directory, let the library walk it.
+    Dir(PathBuf),
+    /// Explicit file list (partial selections, stragglers, single files).
+    Files(Vec<PathBuf>),
+}
+
+impl WorkUnit {
+    pub fn paths(&self) -> Vec<&Path> {
+        match self {
+            WorkUnit::Dir(path) => vec![path.as_path()],
+            WorkUnit::Files(paths) => paths.iter().map(PathBuf::as_path).collect(),
+        }
+    }
+
+    pub fn file_count_hint(&self) -> u64 {
+        match self {
+            WorkUnit::Dir(_) => 0,
+            WorkUnit::Files(paths) => paths.len() as u64,
+        }
+    }
+
+    /// Current logical bytes of the unit's files (fresh stat; for compressed
+    /// files this is the decompressed footprint a migration must fit).
+    pub fn logical_bytes_hint(&self) -> u64 {
+        match self {
+            WorkUnit::Dir(_) => 0,
+            WorkUnit::Files(paths) => paths
+                .iter()
+                .filter_map(|p| p.symlink_metadata().ok())
+                .map(|m| m.len())
+                .sum(),
+        }
+    }
+}
+
+/// Plan using explicit file batches only — used by migration, which needs
+/// exact per-unit control and byte accounting.
+pub fn plan_file_batches(
+    root_path: &Path,
+    candidates: &[CandidateFile],
+    rules: &EffectiveRules,
+    quiet_cutoff_ns: i64,
+) -> Plan {
+    let mut plan = Plan::default();
+    let eligible: Vec<&CandidateFile> = candidates
+        .iter()
+        .filter(|c| c.mtime_ns <= quiet_cutoff_ns && rules.is_included(&c.rel_path))
+        .collect();
+    plan.files_total = eligible.len() as u64;
+    plan.bytes_total = eligible.iter().map(|c| c.size).sum();
+    for chunk in eligible.chunks(FILE_BATCH_SIZE) {
+        plan.units.push(WorkUnit::Files(
+            chunk
+                .iter()
+                .map(|c| abs_path(root_path, &c.rel_path))
+                .collect(),
+        ));
+    }
+    plan
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub units: Vec<WorkUnit>,
+    pub files_total: u64,
+    pub bytes_total: u64,
+}
+
+/// `quiet_cutoff_ns`: files with mtime after this are left for the next sweep.
+pub fn plan(
+    root_path: &Path,
+    candidates: &[CandidateFile],
+    rules: &EffectiveRules,
+    quiet_cutoff_ns: i64,
+) -> Plan {
+    let mut plan = Plan::default();
+
+    // Group by first path segment; "" (single-file root) and top-level files
+    // group under "".
+    let mut groups: BTreeMap<&str, Vec<&CandidateFile>> = BTreeMap::new();
+    for candidate in candidates {
+        let segment = candidate
+            .rel_path
+            .split_once('/')
+            .map_or_else(|| top_level_key(&candidate.rel_path), |(first, _)| first);
+        groups.entry(segment).or_default().push(candidate);
+    }
+
+    for (segment, group) in groups {
+        let eligible: Vec<&CandidateFile> = group
+            .iter()
+            .copied()
+            .filter(|c| c.mtime_ns <= quiet_cutoff_ns)
+            .collect();
+        if eligible.is_empty() {
+            continue;
+        }
+        let has_stragglers = eligible.len() != group.len();
+
+        plan.files_total += eligible.len() as u64;
+        plan.bytes_total += eligible.iter().map(|c| c.size).sum::<u64>();
+
+        let dir_unit_ok = !segment.is_empty()
+            && group.iter().all(|c| c.rel_path.contains('/'))
+            && !has_stragglers
+            && !rules.touches_subtree(segment)
+            && eligible.len() <= DIR_UNIT_MAX_FILES;
+
+        if dir_unit_ok {
+            plan.units.push(WorkUnit::Dir(root_path.join(segment)));
+        } else {
+            for chunk in eligible.chunks(FILE_BATCH_SIZE) {
+                plan.units.push(WorkUnit::Files(
+                    chunk
+                        .iter()
+                        .map(|c| abs_path(root_path, &c.rel_path))
+                        .collect(),
+                ));
+            }
+        }
+    }
+    plan
+}
+
+/// Top-level files (no '/') group under "" so they always go to file batches:
+/// a Dir unit for the root itself would defeat checkpointing entirely.
+fn top_level_key(_rel: &str) -> &'static str {
+    ""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cider_ipc::{MatchKind, Rule, RuleAction};
+
+    fn candidate(rel: &str, size: u64, mtime_ns: i64) -> CandidateFile {
+        CandidateFile {
+            rel_path: rel.into(),
+            size,
+            mtime_ns,
+        }
+    }
+
+    #[test]
+    fn clean_subtree_becomes_dir_unit() {
+        let candidates = vec![
+            candidate("proj/a.txt", 10, 100),
+            candidate("proj/sub/b.txt", 20, 100),
+            candidate("top.txt", 5, 100),
+        ];
+        let plan = plan(
+            Path::new("/root"),
+            &candidates,
+            &EffectiveRules::empty(),
+            1000,
+        );
+        assert_eq!(plan.files_total, 3);
+        assert_eq!(plan.bytes_total, 35);
+        assert_eq!(
+            plan.units,
+            vec![
+                WorkUnit::Files(vec![PathBuf::from("/root/top.txt")]),
+                WorkUnit::Dir(PathBuf::from("/root/proj")),
+            ]
+        );
+    }
+
+    #[test]
+    fn rules_force_file_batches() {
+        let rules = EffectiveRules::new(&[Rule {
+            pattern: "proj/skip.txt".into(),
+            match_kind: MatchKind::Path,
+            action: RuleAction::Exclude,
+        }])
+        .unwrap();
+        let candidates = vec![
+            candidate("proj/a.txt", 10, 100),
+            candidate("proj/b.txt", 20, 100),
+        ];
+        let plan = plan(Path::new("/root"), &candidates, &rules, 1000);
+        assert_eq!(
+            plan.units,
+            vec![WorkUnit::Files(vec![
+                PathBuf::from("/root/proj/a.txt"),
+                PathBuf::from("/root/proj/b.txt"),
+            ])]
+        );
+    }
+
+    #[test]
+    fn quiet_window_excludes_recent_files_and_downgrades_to_batches() {
+        let candidates = vec![
+            candidate("proj/old.txt", 10, 100),
+            candidate("proj/hot.txt", 20, 5000),
+        ];
+        let plan = plan(
+            Path::new("/root"),
+            &candidates,
+            &EffectiveRules::empty(),
+            1000,
+        );
+        // hot.txt is inside the quiet window: skip it, and don't dispatch the
+        // dir (the library would sweep hot.txt in).
+        assert_eq!(plan.files_total, 1);
+        assert_eq!(
+            plan.units,
+            vec![WorkUnit::Files(vec![PathBuf::from("/root/proj/old.txt")])]
+        );
+    }
+
+    #[test]
+    fn all_quiet_yields_empty_plan() {
+        let candidates = vec![candidate("proj/hot.txt", 20, 5000)];
+        let plan = plan(
+            Path::new("/root"),
+            &candidates,
+            &EffectiveRules::empty(),
+            1000,
+        );
+        assert!(plan.units.is_empty());
+        assert_eq!(plan.files_total, 0);
+    }
+
+    #[test]
+    fn large_groups_chunk_into_batches() {
+        let candidates: Vec<CandidateFile> = (0..2500)
+            .map(|i| candidate(&format!("f{i:04}.txt"), 1, 100))
+            .collect();
+        let plan = plan(
+            Path::new("/root"),
+            &candidates,
+            &EffectiveRules::empty(),
+            1000,
+        );
+        assert_eq!(plan.units.len(), 3); // 1000 + 1000 + 500
+        assert_eq!(plan.files_total, 2500);
+    }
+
+    #[test]
+    fn single_file_root_plans_directly() {
+        let candidates = vec![candidate("", 100, 50)];
+        let plan = plan(
+            Path::new("/root/file.txt"),
+            &candidates,
+            &EffectiveRules::empty(),
+            1000,
+        );
+        assert_eq!(
+            plan.units,
+            vec![WorkUnit::Files(vec![PathBuf::from("/root/file.txt")])]
+        );
+    }
+}

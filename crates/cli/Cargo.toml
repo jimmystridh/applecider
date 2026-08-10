@@ -1,0 +1,18 @@
+[package]
+name = "cider"
+description = "Debug CLI for the apple-cider agent, speaking the same protocol as the desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "cider"
+path = "src/main.rs"
+
+[dependencies]
+cider-ipc = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

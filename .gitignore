@@ -1,0 +1,5 @@
+/target
+mac/.build
+mac/.swiftpm
+mac/build
+.DS_Store
