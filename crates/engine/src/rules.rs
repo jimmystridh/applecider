@@ -139,6 +139,7 @@ const HOME_EXCLUDED: &[&str] = &[
     "Library/CloudStorage",
     "Library/Keychains",
     "Library/Biome",
+    "Library/Application Support/Google/Chrome",
 ];
 
 /// Legacy/Maestral Dropbox sync roots sit at the top of the home directory as
@@ -342,6 +343,14 @@ mod tests {
         assert!(effective.prune_dir("Library/CloudStorage"));
         assert!(effective.prune_dir("Library/Mobile Documents"));
         assert!(!effective.is_included("Library/CloudStorage/GoogleDrive-x/file.txt"));
+
+        // Applesauce replaces files atomically. Replacing a live Chrome
+        // LevelDB file leaves Chrome writing to the unlinked original inode
+        // and can make the web-app registry unrecoverable on restart.
+        assert!(effective.prune_dir("Library/Application Support/Google/Chrome"));
+        assert!(!effective.is_included(
+            "Library/Application Support/Google/Chrome/Default/Sync Data/LevelDB/MANIFEST-000001"
+        ));
 
         // Trash and media libraries are excluded anywhere, including root level.
         assert!(effective.prune_dir(".Trash"));

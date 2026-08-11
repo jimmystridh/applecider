@@ -6,6 +6,7 @@
 use crate::catalog::{now_nanos, Catalog};
 use crate::events::Bus;
 use crate::planner::{self, WorkUnit};
+use crate::protected::{ProtectedPaths, PROTECTED_REASON};
 use crate::scanner;
 use applesauce::compressor::Kind;
 use applesauce::progress::{Progress as ApProgress, SkipReason, Task as ApTask};
@@ -297,6 +298,52 @@ fn kind_of(algorithm: Algorithm) -> Kind {
     }
 }
 
+/// Drop protected paths from a work unit before it reaches the library.
+/// Dropped paths are recorded in the catalog and surfaced as skips. Returns
+/// None when nothing in the unit is allowed to proceed.
+fn sanitize_unit(
+    unit: &WorkUnit,
+    protected: &ProtectedPaths,
+    shared: &Arc<BridgeShared>,
+) -> Option<WorkUnit> {
+    let report_dropped = |path: &Path| {
+        shared.skipped.fetch_add(1, Ordering::Relaxed);
+        shared.mark_entry(path, EntryState::Excluded, Some(PROTECTED_REASON));
+        shared.bus.publish(Event::FileSkipped {
+            job_id: shared.job_id,
+            path: path.to_string_lossy().into_owned(),
+            reason: PROTECTED_REASON.to_owned(),
+        });
+        tracing::warn!(
+            "protected path reached the executor and was dropped: {}",
+            path.display()
+        );
+    };
+
+    match unit {
+        WorkUnit::Dir(dir) => {
+            if protected.is_protected(dir) || !protected.within(dir).is_empty() {
+                report_dropped(dir);
+                None
+            } else {
+                Some(unit.clone())
+            }
+        }
+        WorkUnit::Files(paths) => {
+            let (kept, dropped): (Vec<&PathBuf>, Vec<&PathBuf>) =
+                paths.iter().partition(|p| !protected.is_protected(p));
+            for path in dropped {
+                report_dropped(path);
+            }
+            if kept.is_empty() {
+                None
+            } else {
+                Some(WorkUnit::Files(kept.into_iter().cloned().collect()))
+            }
+        }
+    }
+}
+
 /// Run a compress/decompress/migrate job for a root. Blocking; called from
 /// the engine's single worker thread. Returns the terminal state and summary.
 ///
@@ -346,6 +393,8 @@ pub fn execute(
         JobOp::Decompress | JobOp::Migrate => EntryState::Compressed,
         JobOp::Measure => unreachable!("measure jobs don't go through execute()"),
     };
+    let protected = ProtectedPaths::current()
+        .unwrap_or_else(|| ProtectedPaths::from_home(Path::new("/nonexistent")));
     let candidates = catalog
         .candidate_files(root.id, candidate_state)
         .unwrap_or_default();
@@ -354,7 +403,7 @@ pub fn execute(
         // Migration needs exact per-unit byte accounting for the free-space
         // preflight, so it always uses explicit file batches.
         JobOp::Migrate => planner::plan_file_batches(&root_path, &candidates, &rules, quiet_cutoff),
-        _ => planner::plan(&root_path, &candidates, &rules, quiet_cutoff),
+        _ => planner::plan(&root_path, &candidates, &rules, &protected, quiet_cutoff),
     };
 
     // Incremental sweeps that found nothing to do finish quietly — no run
@@ -404,6 +453,15 @@ pub fn execute(
             cancelled = true;
             break;
         }
+        // Final safety gate (incident 2026-08-10): no protected path may
+        // reach the library, no matter what the catalog or planner said.
+        // This is what makes stale catalog rows and future scanner
+        // regressions harmless.
+        let unit = match sanitize_unit(unit, &protected, &shared) {
+            Some(unit) => unit,
+            None => continue, // entire unit was protected
+        };
+        let unit = &unit;
         match op {
             JobOp::Compress | JobOp::Decompress => {
                 let stats = match op {
@@ -711,6 +769,54 @@ mod tests {
         let after_type = format!("{}", info.decmpfs_info.unwrap().unwrap().compression_type);
         assert!(after_type.to_lowercase().contains("zlib"), "{after_type}");
         assert_eq!(fs::read(dir.path().join("doc.txt")).unwrap(), content);
+    }
+
+    /// Incident regression: stale Ready catalog rows pointing into protected
+    /// paths are dropped at the executor's final gate, with a skip record.
+    #[test]
+    fn sanitize_unit_drops_protected_paths() {
+        let protected = ProtectedPaths::from_home(Path::new("/root"));
+        let catalog = Arc::new(Catalog::open_in_memory().unwrap());
+        let bus = Bus::new();
+        let events = bus.subscribe();
+        let shared = Arc::new(BridgeShared {
+            job_id: 9,
+            run_id: 0,
+            root_id: 1,
+            root_path: PathBuf::from("/root"),
+            catalog,
+            bus,
+            files_done: AtomicU64::new(0),
+            bytes_done: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        });
+
+        // Mixed file batch: the Chrome path is dropped, the rest proceeds.
+        let chrome = PathBuf::from(
+            "/root/Library/Application Support/Google/Chrome/Default/History",
+        );
+        let ok = PathBuf::from("/root/Documents/fine.txt");
+        let unit = WorkUnit::Files(vec![chrome.clone(), ok.clone()]);
+        let sanitized = sanitize_unit(&unit, &protected, &shared).expect("kept paths remain");
+        assert_eq!(sanitized, WorkUnit::Files(vec![ok]));
+        assert_eq!(shared.skipped.load(Ordering::Relaxed), 1);
+        assert!(events.try_iter().any(|e| matches!(
+            e,
+            Event::FileSkipped { reason, .. } if reason.contains("protected")
+        )));
+
+        // A directory unit containing a protected path is refused whole.
+        let unit = WorkUnit::Dir(PathBuf::from("/root/Library"));
+        assert!(sanitize_unit(&unit, &protected, &shared).is_none());
+
+        // Fully protected file batch → nothing to do.
+        let unit = WorkUnit::Files(vec![chrome]);
+        assert!(sanitize_unit(&unit, &protected, &shared).is_none());
+
+        // Untouched units pass through unchanged.
+        let unit = WorkUnit::Dir(PathBuf::from("/root/Documents"));
+        assert_eq!(sanitize_unit(&unit, &protected, &shared), Some(unit));
     }
 
     #[test]

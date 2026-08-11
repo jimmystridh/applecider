@@ -185,6 +185,10 @@ struct LocationView: View {
     let root: Root
     @State private var showingSettings = false
     @State private var confirmingMigrate = false
+    @State private var confirmingLargeSweep = false
+
+    /// Above this many candidate files, warn about rewrite/backup cost first.
+    private static let largeSweepThreshold: UInt64 = 10_000
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -195,8 +199,14 @@ struct LocationView: View {
             footer
         }
         .toolbar {
-            Button("Compress Now") { Task { await model.compress(rootId: root.id) } }
-                .keyboardShortcut("r")
+            Button("Compress Now") {
+                if (model.stats?.readyFiles ?? 0) >= Self.largeSweepThreshold {
+                    confirmingLargeSweep = true
+                } else {
+                    Task { await model.compress(rootId: root.id) }
+                }
+            }
+            .keyboardShortcut("r")
             Button {
                 showingSettings = true
             } label: {
@@ -213,6 +223,17 @@ struct LocationView: View {
         }
         .sheet(isPresented: $showingSettings) {
             LocationSettingsView(root: root)
+        }
+        .alert(
+            "Compress \((model.stats?.readyFiles ?? 0).formatted()) files?",
+            isPresented: $confirmingLargeSweep
+        ) {
+            Button("Compress") { Task { await model.compress(rootId: root.id) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "Each compressed file is rewritten on disk. Time Machine and other backup tools will treat all of them as changed and re-copy them on the next backup."
+            )
         }
         .alert("Migrate compressed files?", isPresented: $confirmingMigrate) {
             Button("Migrate") { Task { await model.migrate(rootId: root.id) } }

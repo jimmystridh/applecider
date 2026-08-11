@@ -335,6 +335,26 @@ impl Catalog {
         )
     }
 
+    /// Force every row at or under `rel_prefix` to Excluded (safety-policy
+    /// decontamination: stale Ready rows under a newly protected path must
+    /// never reach the planner).
+    pub fn mark_prefix_excluded(
+        &self,
+        root_id: i64,
+        rel_prefix: &str,
+        reason: &str,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let child_start = format!("{rel_prefix}/");
+        let child_end = format!("{rel_prefix}/\u{10FFFF}");
+        conn.execute(
+            "UPDATE entries SET state = 'excluded', reason = ?4
+             WHERE root_id = ?1 AND state != 'excluded'
+               AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?5))",
+            params![root_id, rel_prefix, child_start, reason, child_end],
+        )
+    }
+
     /// Scoped variant for incremental scans: prunes only rows at or under
     /// `rel_prefix`.
     pub fn prune_stale_entries_under(
@@ -811,6 +831,53 @@ mod tests {
             .unwrap();
         assert_eq!(page2.len(), 1);
         assert!(cursor2.is_none());
+    }
+
+    #[test]
+    fn mark_prefix_excluded_decontaminates() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        let root = catalog
+            .add_root("/tmp/x", "x", &RootSettings::default())
+            .unwrap();
+        let rows = vec![
+            EntryRow {
+                rel_path: "Chrome/Default/History".into(),
+                is_dir: false,
+                size: 100,
+                mtime_ns: 1,
+                on_disk_size: 100,
+                state: EntryState::Ready,
+                reason: None,
+            },
+            EntryRow {
+                rel_path: "Chrome".into(),
+                is_dir: true,
+                size: 0,
+                mtime_ns: 1,
+                on_disk_size: 0,
+                state: EntryState::Ready,
+                reason: None,
+            },
+            EntryRow {
+                rel_path: "Chromium-lookalike/file".into(),
+                is_dir: false,
+                size: 100,
+                mtime_ns: 1,
+                on_disk_size: 100,
+                state: EntryState::Ready,
+                reason: None,
+            },
+        ];
+        catalog.upsert_entries(root.id, &rows, 10).unwrap();
+
+        let changed = catalog
+            .mark_prefix_excluded(root.id, "Chrome", "protected")
+            .unwrap();
+        assert_eq!(changed, 2, "the dir and its child, not the lookalike");
+
+        let ready = catalog.candidate_files(root.id, EntryState::Ready).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].rel_path, "Chromium-lookalike/file");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use crate::catalog::{now_nanos, Catalog, EntryRow};
 use crate::events::Bus;
+use crate::protected::{ProtectedPaths, PROTECTED_REASON};
 use crate::rules::EffectiveRules;
 use crate::sysinfo::{self, SF_DATALESS};
 use cider_ipc::{EntryState, Event, Root, RootStats};
@@ -19,6 +20,26 @@ const PROGRESS_EVERY: u64 = 5000;
 
 /// Largest file the decmpfs format can represent (applesauce skips at u32::MAX).
 const MAX_COMPRESSIBLE: u64 = u32::MAX as u64;
+
+/// Why a walk entry was excluded by the safety layer (jwalk client state).
+const SAFETY_NONE: u8 = 0;
+const SAFETY_PROTECTED: u8 = 1;
+const SAFETY_DB_MARKER: u8 = 2;
+
+pub const DB_MARKER_REASON: &str = "inside a live database directory (LevelDB/SQLite markers)";
+
+/// Directory listings containing these names are live transactional stores;
+/// the whole directory is skipped as a unit (defense in depth — the primary
+/// boundary is the protected-path layer).
+fn is_db_marker(name: &str) -> bool {
+    name == "CURRENT"
+        || name == "LOCK"
+        || name.starts_with("MANIFEST-")
+        || name.ends_with(".ldb")
+        || name.ends_with(".sst")
+        || name.ends_with("-wal")
+        || name.ends_with("-shm")
+}
 
 pub fn mtime_ns(metadata: &Metadata) -> i64 {
     metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec()
@@ -78,6 +99,7 @@ fn walk_into(
     bus: &Bus,
     root: &Root,
     rules: &Arc<EffectiveRules>,
+    protected: &ProtectedPaths,
     walk_path: &Path,
     volume_supports: bool,
     scan_id: i64,
@@ -88,16 +110,34 @@ fn walk_into(
 
     let prune_root = root_path.clone();
     let walk_rules = Arc::clone(rules);
-    let walker = jwalk::WalkDir::new(walk_path).process_read_dir(
+    // Only pay the per-entry protected comparison when protected paths can
+    // actually appear under this walk.
+    let walk_protected = if protected.within(walk_path).is_empty() {
+        None
+    } else {
+        Some(protected.clone())
+    };
+    let walker = jwalk::WalkDirGeneric::<((), u8)>::new(walk_path).process_read_dir(
         move |_depth, _dir_path, _state, entries| {
+            let has_db_markers = entries.iter().flatten().any(|entry| {
+                !entry.file_type().is_dir() && is_db_marker(&entry.file_name().to_string_lossy())
+            });
             for entry in entries.iter_mut().flatten() {
+                if has_db_markers {
+                    entry.client_state = SAFETY_DB_MARKER;
+                }
+                if let Some(protected) = &walk_protected {
+                    if protected.is_protected(&entry.path()) {
+                        entry.client_state = SAFETY_PROTECTED;
+                    }
+                }
                 if entry.file_type().is_dir() {
-                    if let Some(rel) = rel_of(&prune_root, &entry.path()) {
-                        if walk_rules.prune_dir(&rel) {
-                            // Keep the dir row (it shows as Excluded) but
-                            // don't descend into it.
-                            entry.read_children_path = None;
-                        }
+                    let user_pruned = rel_of(&prune_root, &entry.path())
+                        .is_some_and(|rel| walk_rules.prune_dir(&rel));
+                    if user_pruned || entry.client_state != SAFETY_NONE {
+                        // Keep the dir row (it shows as Excluded) but don't
+                        // descend into it.
+                        entry.read_children_path = None;
                     }
                 }
             }
@@ -120,12 +160,18 @@ fn walk_into(
         if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
             continue;
         }
+        let safety = entry.client_state;
+        let safety_reason = match safety {
+            SAFETY_PROTECTED => Some(PROTECTED_REASON),
+            SAFETY_DB_MARKER => Some(DB_MARKER_REASON),
+            _ => None,
+        };
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
 
         let row = if file_type.is_dir() {
-            let excluded = rules.prune_dir(&rel);
+            let excluded = safety != SAFETY_NONE || rules.prune_dir(&rel);
             EntryRow {
                 rel_path: rel,
                 is_dir: true,
@@ -137,7 +183,7 @@ fn walk_into(
                 } else {
                     EntryState::Ready
                 },
-                reason: None,
+                reason: safety_reason.map(str::to_owned),
             }
         } else {
             *files_seen += 1;
@@ -147,16 +193,28 @@ fn walk_into(
                     files_seen: *files_seen,
                 });
             }
-            let included = rules.is_included(&rel);
-            let (state, reason) = classify_file(&metadata, included, volume_supports);
-            EntryRow {
-                rel_path: rel,
-                is_dir: false,
-                size: metadata.len(),
-                mtime_ns: mtime_ns(&metadata),
-                on_disk_size: on_disk_size(&metadata),
-                state,
-                reason: reason.map(str::to_owned),
+            if safety != SAFETY_NONE {
+                EntryRow {
+                    rel_path: rel,
+                    is_dir: false,
+                    size: metadata.len(),
+                    mtime_ns: mtime_ns(&metadata),
+                    on_disk_size: on_disk_size(&metadata),
+                    state: EntryState::Excluded,
+                    reason: safety_reason.map(str::to_owned),
+                }
+            } else {
+                let included = rules.is_included(&rel);
+                let (state, reason) = classify_file(&metadata, included, volume_supports);
+                EntryRow {
+                    rel_path: rel,
+                    is_dir: false,
+                    size: metadata.len(),
+                    mtime_ns: mtime_ns(&metadata),
+                    on_disk_size: on_disk_size(&metadata),
+                    state,
+                    reason: reason.map(str::to_owned),
+                }
             }
         };
 
@@ -193,9 +251,15 @@ pub fn scan_root(
     let scan_id = now_nanos();
 
     bus.publish(Event::ScanStarted { root_id: root.id });
+    let protected = ProtectedPaths::current()
+        .unwrap_or_else(|| ProtectedPaths::from_home(Path::new("/nonexistent")));
 
     if root_meta.is_file() {
-        let (state, reason) = classify_file(&root_meta, true, volume_supports);
+        let (state, reason) = if protected.is_protected(&root_path) {
+            (EntryState::Excluded, Some(PROTECTED_REASON))
+        } else {
+            classify_file(&root_meta, true, volume_supports)
+        };
         let row = EntryRow {
             rel_path: String::new(),
             is_dir: false,
@@ -208,6 +272,11 @@ pub fn scan_root(
         catalog
             .upsert_entries(root.id, &[row], scan_id)
             .map_err(db_err)?;
+    } else if protected.is_protected(&root_path) {
+        // A pre-hardening root inside a protected path: neutralize everything.
+        catalog
+            .mark_prefix_excluded(root.id, "", PROTECTED_REASON)
+            .map_err(db_err)?;
     } else {
         let mut files_seen: u64 = 0;
         walk_into(
@@ -215,6 +284,7 @@ pub fn scan_root(
             bus,
             root,
             rules,
+            &protected,
             &root_path,
             volume_supports,
             scan_id,
@@ -249,10 +319,20 @@ pub fn scan_dirs(
     let scan_id = now_nanos();
 
     bus.publish(Event::ScanStarted { root_id: root.id });
+    let protected = ProtectedPaths::current()
+        .unwrap_or_else(|| ProtectedPaths::from_home(Path::new("/nonexistent")));
     let mut files_seen: u64 = 0;
 
     for dir in dirs {
         if !dir.starts_with(&root_path) {
+            continue;
+        }
+        if protected.is_protected(dir) {
+            // Changes inside protected paths are none of our business; make
+            // sure no stale rows under them stay eligible either.
+            if let Some(prefix) = rel_of(&root_path, dir) {
+                let _ = catalog.mark_prefix_excluded(root.id, &prefix, PROTECTED_REASON);
+            }
             continue;
         }
         let Some(prefix) = rel_of(&root_path, dir) else {
@@ -262,6 +342,7 @@ pub fn scan_dirs(
                 bus,
                 root,
                 rules,
+                &protected,
                 &root_path,
                 volume_supports,
                 scan_id,
@@ -278,6 +359,7 @@ pub fn scan_dirs(
                 bus,
                 root,
                 rules,
+                &protected,
                 dir,
                 volume_supports,
                 scan_id,
@@ -489,6 +571,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stats.files, 1, "only top.txt remains");
+    }
+
+    /// Incident regression: a directory carrying live-database markers is
+    /// skipped as a unit, and user include rules cannot bring it back.
+    #[test]
+    fn database_marker_dir_skipped_as_unit() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let db = dir.path().join("Sync Data/LevelDB");
+        fs::create_dir_all(&db).unwrap();
+        fs::write(db.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        fs::write(db.join("MANIFEST-000001"), vec![b'm'; 4096]).unwrap();
+        fs::write(db.join("000005.ldb"), vec![b'x'; 8192]).unwrap();
+        fs::write(db.join("000287.log"), vec![b'l'; 8192]).unwrap();
+        fs::write(dir.path().join("normal.txt"), vec![b'n'; 4096]).unwrap();
+        // SQLite flavor too.
+        let app = dir.path().join("app");
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("store.db"), vec![b'd'; 4096]).unwrap();
+        fs::write(app.join("store.db-wal"), vec![b'w'; 4096]).unwrap();
+
+        let catalog = Catalog::open_in_memory().unwrap();
+        let root = catalog
+            .add_root(dir.path().to_str().unwrap(), "db", &RootSettings::default())
+            .unwrap();
+        // A user include rule on a file inside the database dir must not
+        // override the safety exclusion.
+        let include_rule = vec![Rule {
+            pattern: "Sync Data/LevelDB/000287.log".into(),
+            match_kind: MatchKind::Path,
+            action: RuleAction::Include,
+        }];
+        let rules = Arc::new(EffectiveRules::new(&include_rule).unwrap());
+        let stats = scan_root(&catalog, &Bus::new(), &root, &rules).unwrap();
+
+        assert_eq!(stats.ready_files, 1, "only normal.txt is eligible");
+        let ready = catalog.candidate_files(root.id, EntryState::Ready).unwrap();
+        assert_eq!(ready[0].rel_path, "normal.txt");
+        // Everything in both database dirs is excluded, including the log the
+        // include rule pointed at.
+        let (entries, _) = catalog
+            .query_entries(&cider_ipc::CatalogQueryParams {
+                root_id: root.id,
+                prefix: None,
+                state: Some(EntryState::Excluded),
+                cursor: None,
+                limit: 100,
+            })
+            .unwrap();
+        let excluded: Vec<_> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(excluded.contains(&"Sync Data/LevelDB/000287.log"));
+        assert!(excluded.contains(&"Sync Data/LevelDB/000005.ldb"));
+        assert!(excluded.contains(&"app/store.db"));
+        assert!(entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .all(|e| e.reason.as_deref() == Some(DB_MARKER_REASON)));
     }
 
     #[test]

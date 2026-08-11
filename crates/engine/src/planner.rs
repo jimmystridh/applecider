@@ -7,6 +7,7 @@
 //! dispatched as explicit file batches.
 
 use crate::catalog::CandidateFile;
+use crate::protected::ProtectedPaths;
 use crate::rules::EffectiveRules;
 use crate::scanner::abs_path;
 use std::collections::BTreeMap;
@@ -88,10 +89,16 @@ pub struct Plan {
 }
 
 /// `quiet_cutoff_ns`: files with mtime after this are left for the next sweep.
+///
+/// `protected` shapes dispatch, not candidacy (protected files never become
+/// candidates): a directory unit hands the whole subtree to the library's own
+/// walker, so a subtree containing a protected path must never be dispatched
+/// as a directory.
 pub fn plan(
     root_path: &Path,
     candidates: &[CandidateFile],
     rules: &EffectiveRules,
+    protected: &ProtectedPaths,
     quiet_cutoff_ns: i64,
 ) -> Plan {
     let mut plan = Plan::default();
@@ -125,7 +132,8 @@ pub fn plan(
             && group.iter().all(|c| c.rel_path.contains('/'))
             && !has_stragglers
             && !rules.touches_subtree(segment)
-            && eligible.len() <= DIR_UNIT_MAX_FILES;
+            && eligible.len() <= DIR_UNIT_MAX_FILES
+            && protected.within(&root_path.join(segment)).is_empty();
 
         if dir_unit_ok {
             plan.units.push(WorkUnit::Dir(root_path.join(segment)));
@@ -162,6 +170,38 @@ mod tests {
         }
     }
 
+    /// Protected set anchored at a home that matches nothing under /root.
+    fn test_protected() -> ProtectedPaths {
+        ProtectedPaths::from_home(Path::new("/nonexistent-home"))
+    }
+
+    #[test]
+    fn protected_subtree_never_becomes_dir_unit() {
+        // Home = /root, so /root/Library/... are protected paths. A clean
+        // candidate group under Library must still dispatch as file batches:
+        // a Dir unit would let the library's walker descend into Chrome.
+        let protected = ProtectedPaths::from_home(Path::new("/root"));
+        let candidates = vec![
+            candidate("Library/Fonts/a.ttf", 10, 100),
+            candidate("Library/Fonts/b.ttf", 20, 100),
+        ];
+        let plan = plan(
+            Path::new("/root"),
+            &candidates,
+            &EffectiveRules::empty(),
+            &protected,
+            1000,
+        );
+        assert_eq!(
+            plan.units,
+            vec![WorkUnit::Files(vec![
+                PathBuf::from("/root/Library/Fonts/a.ttf"),
+                PathBuf::from("/root/Library/Fonts/b.ttf"),
+            ])],
+            "Library group must not be a Dir unit while protected paths live under it"
+        );
+    }
+
     #[test]
     fn clean_subtree_becomes_dir_unit() {
         let candidates = vec![
@@ -173,6 +213,7 @@ mod tests {
             Path::new("/root"),
             &candidates,
             &EffectiveRules::empty(),
+            &test_protected(),
             1000,
         );
         assert_eq!(plan.files_total, 3);
@@ -198,7 +239,7 @@ mod tests {
             candidate("proj/a.txt", 10, 100),
             candidate("proj/b.txt", 20, 100),
         ];
-        let plan = plan(Path::new("/root"), &candidates, &rules, 1000);
+        let plan = plan(Path::new("/root"), &candidates, &rules, &test_protected(), 1000);
         assert_eq!(
             plan.units,
             vec![WorkUnit::Files(vec![
@@ -218,6 +259,7 @@ mod tests {
             Path::new("/root"),
             &candidates,
             &EffectiveRules::empty(),
+            &test_protected(),
             1000,
         );
         // hot.txt is inside the quiet window: skip it, and don't dispatch the
@@ -236,6 +278,7 @@ mod tests {
             Path::new("/root"),
             &candidates,
             &EffectiveRules::empty(),
+            &test_protected(),
             1000,
         );
         assert!(plan.units.is_empty());
@@ -251,6 +294,7 @@ mod tests {
             Path::new("/root"),
             &candidates,
             &EffectiveRules::empty(),
+            &test_protected(),
             1000,
         );
         assert_eq!(plan.units.len(), 3); // 1000 + 1000 + 500
@@ -264,6 +308,7 @@ mod tests {
             Path::new("/root/file.txt"),
             &candidates,
             &EffectiveRules::empty(),
+            &test_protected(),
             1000,
         );
         assert_eq!(

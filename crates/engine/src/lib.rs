@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod events;
 pub mod executor;
 pub mod planner;
+pub mod protected;
 pub mod rules;
 pub mod scanner;
 pub mod scheduler;
@@ -103,6 +104,34 @@ impl Engine {
                 tracing::info!("closed {orphaned} run(s) interrupted by a previous shutdown");
             }
         }
+        // Safety-policy catch-up: rows scanned under an older policy may
+        // still be Ready inside now-protected paths; neutralize them before
+        // any job can plan from them.
+        if let Some(protected) = protected::ProtectedPaths::current() {
+            if let Ok(roots) = catalog.list_roots() {
+                for root in &roots {
+                    let root_path = Path::new(&root.path);
+                    for protected_path in protected.within(root_path) {
+                        if let Ok(rel) = protected_path.strip_prefix(root_path) {
+                            let rel = rel.to_string_lossy();
+                            if let Ok(n) = catalog.mark_prefix_excluded(
+                                root.id,
+                                &rel,
+                                protected::PROTECTED_REASON,
+                            ) {
+                                if n > 0 {
+                                    tracing::info!(
+                                        "excluded {n} stale catalog rows under {} (root {})",
+                                        protected_path.display(),
+                                        root.id
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (job_tx, job_rx) = crossbeam_channel::unbounded();
         let engine = Arc::new(Engine {
             catalog: Arc::new(catalog),
@@ -178,6 +207,17 @@ impl Engine {
             return Err(EngineError::Invalid(
                 "the agent's own data directory cannot be managed".into(),
             ));
+        }
+        // Hard safety boundary: never allow a protected path (or anything
+        // inside one) to become a root. Fails closed if HOME is unknowable.
+        let protected = protected::ProtectedPaths::current().ok_or_else(|| {
+            EngineError::Invalid("cannot determine the home directory; refusing to add".into())
+        })?;
+        if protected.is_protected(&canonical) {
+            return Err(EngineError::Invalid(format!(
+                "{canonical_str} contains live application data (databases held open by \
+                 running apps); compressing it can corrupt them"
+            )));
         }
         if let Some(home) = std::env::var_os("HOME") {
             if rules::inside_cloud_sync_root(Path::new(&home), &canonical) {
@@ -617,6 +657,49 @@ mod tests {
             assert!(
                 matches!(engine.root_add(path, None), Err(EngineError::Invalid(_))),
                 "{path} must be rejected"
+            );
+        }
+    }
+
+    /// Incident regression: protected paths (and their descendants, and
+    /// symlinks to them) can never become managed roots. Paths are checked
+    /// only when they exist on the machine running the tests.
+    #[test]
+    fn protected_roots_rejected() {
+        let engine = Engine::start_in_memory().unwrap();
+        let home = std::env::var("HOME").unwrap();
+        let candidates = [
+            format!("{home}/Library/Application Support/Google/Chrome"),
+            format!("{home}/Library/Application Support/Google/Chrome/Default"),
+            format!("{home}/Library/Application Support/AppleCider"),
+            format!("{home}/Library/Messages"),
+            format!("{home}/Library/Containers"),
+        ];
+        for path in &candidates {
+            if !Path::new(path).exists() {
+                continue;
+            }
+            assert!(
+                matches!(engine.root_add(path, None), Err(EngineError::Invalid(_))),
+                "{path} must be rejected as a root"
+            );
+        }
+
+        // A symlink pointing into a protected path is resolved and rejected.
+        let chrome = format!("{home}/Library/Application Support/Google/Chrome");
+        if Path::new(&chrome).exists() {
+            let link_dir = tempfile::Builder::new()
+                .prefix(".cider-test-")
+                .tempdir_in(&home)
+                .unwrap();
+            let link = link_dir.path().join("sneaky");
+            std::os::unix::fs::symlink(&chrome, &link).unwrap();
+            assert!(
+                matches!(
+                    engine.root_add(link.to_str().unwrap(), None),
+                    Err(EngineError::Invalid(_))
+                ),
+                "symlink into Chrome must be rejected"
             );
         }
     }
