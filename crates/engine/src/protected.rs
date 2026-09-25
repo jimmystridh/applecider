@@ -53,6 +53,12 @@ const HOME_PROTECTED: &[&str] = &[
 /// The reason string recorded in the catalog and shown in the UI.
 pub const PROTECTED_REASON: &str = "protected: live application data";
 
+/// Version of the safety policy, recorded in every audit row so future
+/// incident analysis can tell which rules were in force at the time.
+/// Bump when `HOME_PROTECTED`, the db-marker patterns, or enforcement
+/// boundaries change.
+pub const POLICY_VERSION: u32 = 1;
+
 #[derive(Debug, Clone)]
 pub struct ProtectedPaths {
     /// (lowercased normalized form for matching, original path for display)

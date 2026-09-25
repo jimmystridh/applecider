@@ -3,19 +3,23 @@
 //! implements the applesauce Progress/Task traits, feeding the UI event
 //! stream and writing library verdicts back into the catalog.
 
-use crate::catalog::{now_nanos, Catalog};
+use crate::catalog::{now_nanos, AuditRow, Catalog};
 use crate::events::Bus;
 use crate::planner::{self, WorkUnit};
 use crate::protected::{ProtectedPaths, PROTECTED_REASON};
 use crate::scanner;
+use crate::sysinfo;
 use applesauce::compressor::Kind;
 use applesauce::progress::{Progress as ApProgress, SkipReason, Task as ApTask};
 use cider_ipc::{
     Algorithm, EntryState, Event, JobOp, JobProgress, JobState, JobTrigger, Root, RunSummary,
 };
+use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Job control
@@ -104,6 +108,49 @@ struct BridgeShared {
     bytes_done: AtomicU64,
     skipped: AtomicU64,
     errors: AtomicU64,
+    /// Audit trail (incident P2): buffered rows, flushed per unit.
+    audit: Mutex<Vec<AuditRow>>,
+    /// Target algorithm recorded on replacement rows (None for decompress).
+    audit_algorithm: Option<String>,
+    /// Paths open somewhere on the system, refreshed periodically by the
+    /// executor. None = snapshot unavailable.
+    open_files: RwLock<Option<Arc<HashSet<PathBuf>>>>,
+}
+
+impl BridgeShared {
+    fn push_audit(&self, row: AuditRow) {
+        self.audit.lock().unwrap().push(row);
+    }
+
+    fn flush_audit(&self) {
+        let rows: Vec<AuditRow> = std::mem::take(&mut *self.audit.lock().unwrap());
+        if let Err(e) = self.catalog.insert_audit_batch(&rows) {
+            tracing::warn!("audit flush failed ({} rows): {e}", rows.len());
+        }
+    }
+
+    fn audit_row(&self, path: &Path, action: &'static str) -> AuditRow {
+        AuditRow {
+            run_id: self.run_id,
+            root_id: Some(self.root_id),
+            path: path.to_string_lossy().into_owned(),
+            action,
+            reason: None,
+            old_inode: None,
+            new_inode: None,
+            size: None,
+            algorithm: self.audit_algorithm.clone(),
+            db_marker: path
+                .file_name()
+                .is_some_and(|n| scanner::is_db_marker(&n.to_string_lossy())),
+            open_at_preflight: self
+                .open_files
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|open| open.contains(path)),
+        }
+    }
 }
 
 impl BridgeShared {
@@ -181,6 +228,10 @@ impl ApProgress for EventBridge {
             .insert_run_error(self.shared.run_id, &path.to_string_lossy(), message);
         self.shared
             .mark_entry(path, EntryState::Error, Some(message));
+        let mut row = self.shared.audit_row(path, "error");
+        row.reason = Some(message.to_owned());
+        row.old_inode = path.symlink_metadata().ok().map(|m| m.ino());
+        self.shared.push_audit(row);
         self.shared.bus.publish(Event::JobError {
             job_id: self.shared.job_id,
             path: Some(path.to_string_lossy().into_owned()),
@@ -204,10 +255,14 @@ impl ApProgress for EventBridge {
             path: path.to_string_lossy().into_owned(),
             size,
         });
+        // Preflight capture for the audit trail: the inode about to be
+        // replaced, and whether anything currently holds the file open.
+        let old_inode = path.symlink_metadata().ok().map(|m| m.ino());
         FileTask {
             shared: Arc::clone(&self.shared),
             path: path.to_path_buf(),
             size,
+            old_inode,
             done: AtomicU64::new(0),
             last_emitted: AtomicU64::new(0),
         }
@@ -219,6 +274,7 @@ pub struct FileTask {
     shared: Arc<BridgeShared>,
     path: PathBuf,
     size: u64,
+    old_inode: Option<u64>,
     done: AtomicU64,
     last_emitted: AtomicU64,
 }
@@ -254,6 +310,11 @@ impl ApTask for FileTask {
             .insert_run_error(self.shared.run_id, &self.path.to_string_lossy(), message);
         self.shared
             .mark_entry(&self.path, EntryState::Error, Some(message));
+        let mut row = self.shared.audit_row(&self.path, "error");
+        row.reason = Some(message.to_owned());
+        row.old_inode = self.old_inode;
+        row.size = Some(self.size);
+        self.shared.push_audit(row);
         self.shared.bus.publish(Event::JobError {
             job_id: self.shared.job_id,
             path: Some(self.path.to_string_lossy().into_owned()),
@@ -279,6 +340,18 @@ impl ApTask for FileTask {
 impl Drop for FileTask {
     fn drop(&mut self) {
         self.shared.files_done.fetch_add(1, Ordering::Relaxed);
+        // Replacement detection: applesauce renames a new inode over the
+        // path on success; a changed inode is the definitive audit signal.
+        if let Ok(metadata) = self.path.symlink_metadata() {
+            let new_inode = metadata.ino();
+            if self.old_inode.is_some() && self.old_inode != Some(new_inode) {
+                let mut row = self.shared.audit_row(&self.path, "replaced");
+                row.old_inode = self.old_inode;
+                row.new_inode = Some(new_inode);
+                row.size = Some(self.size);
+                self.shared.push_audit(row);
+            }
+        }
         self.shared.bus.publish(Event::FileDone {
             job_id: self.shared.job_id,
             path: self.path.to_string_lossy().into_owned(),
@@ -309,6 +382,10 @@ fn sanitize_unit(
     let report_dropped = |path: &Path| {
         shared.skipped.fetch_add(1, Ordering::Relaxed);
         shared.mark_entry(path, EntryState::Excluded, Some(PROTECTED_REASON));
+        let mut row = shared.audit_row(path, "skipped");
+        row.reason = Some(PROTECTED_REASON.to_owned());
+        row.old_inode = path.symlink_metadata().ok().map(|m| m.ino());
+        shared.push_audit(row);
         shared.bus.publish(Event::FileSkipped {
             job_id: shared.job_id,
             path: path.to_string_lossy().into_owned(),
@@ -421,6 +498,17 @@ pub fn execute(
 
     // 3. Run units through the library, checkpointing between them.
     let run_id = catalog.insert_run(Some(root.id), trigger).unwrap_or(0);
+    let audit_algorithm = match op {
+        JobOp::Compress | JobOp::Migrate => Some(
+            match root.settings.algorithm {
+                Algorithm::Lzfse => "lzfse",
+                Algorithm::Zlib => "zlib",
+                Algorithm::Lzvn => "lzvn",
+            }
+            .to_owned(),
+        ),
+        _ => None,
+    };
     let shared = Arc::new(BridgeShared {
         job_id,
         run_id,
@@ -432,6 +520,9 @@ pub fn execute(
         bytes_done: AtomicU64::new(0),
         skipped: AtomicU64::new(0),
         errors: AtomicU64::new(0),
+        audit: Mutex::new(Vec::new()),
+        audit_algorithm,
+        open_files: RwLock::new(None),
     });
     let bridge = EventBridge {
         shared: Arc::clone(&shared),
@@ -447,11 +538,21 @@ pub fn execute(
 
     /// Free headroom demanded beyond a migration unit's logical size.
     const MIGRATE_FREE_MARGIN: u64 = 1 << 30;
+    /// Open-file snapshots older than this are refreshed between units.
+    const OPEN_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(30);
+
+    let mut open_snapshot_taken: Option<Instant> = None;
 
     for unit in &plan.units {
         if !control.checkpoint() {
             cancelled = true;
             break;
+        }
+        // Keep the audit trail's open-at-preflight signal reasonably fresh
+        // without paying the process walk on every unit.
+        if open_snapshot_taken.is_none_or(|t| t.elapsed() >= OPEN_SNAPSHOT_MAX_AGE) {
+            *shared.open_files.write().unwrap() = sysinfo::open_file_paths().map(Arc::new);
+            open_snapshot_taken = Some(Instant::now());
         }
         // Final safety gate (incident 2026-08-10): no protected path may
         // reach the library, no matter what the catalog or planner said.
@@ -496,7 +597,7 @@ pub fn execute(
                 // Preflight: this unit's files exist decompressed on disk for
                 // a moment; require headroom before touching anything.
                 let unit_logical = unit.logical_bytes_hint();
-                let free = crate::sysinfo::volume_info(&root_path)
+                let free = sysinfo::volume_info(&root_path)
                     .map(|v| v.free_bytes)
                     .unwrap_or(0);
                 if free < unit_logical + MIGRATE_FREE_MARGIN {
@@ -555,6 +656,7 @@ pub fn execute(
             }
         }
 
+        shared.flush_audit();
         bus.publish(Event::UnitDone {
             job_id,
             progress: JobProgress {
@@ -566,6 +668,12 @@ pub fn execute(
         });
     }
 
+    // The library releases per-file Task handles *after* it reports final
+    // stats (upstream note: progress drop is not synchronous), so the last
+    // file's audit row can trail the loop by a few milliseconds. Give the
+    // stragglers a moment, then flush.
+    std::thread::sleep(Duration::from_millis(100));
+    shared.flush_audit();
     summary.files_skipped = shared.skipped.load(Ordering::Relaxed);
     summary.error_count = shared.errors.load(Ordering::Relaxed);
 
@@ -689,6 +797,21 @@ mod tests {
         }
         assert!(saw_finish);
 
+        // Audit trail (incident P2): each replacement recorded the inode
+        // swap, algorithm, and policy version.
+        let audit = catalog.list_audit(None, Some("replaced"), 10).unwrap();
+        assert_eq!(audit.len(), 2, "one row per compressed file: {audit:?}");
+        for record in &audit {
+            assert_ne!(record.old_inode, record.new_inode);
+            assert!(record.old_inode.is_some() && record.new_inode.is_some());
+            assert_eq!(record.algorithm.as_deref(), Some("lzfse"));
+            assert_eq!(record.policy_version, crate::protected::POLICY_VERSION);
+            // The new inode is what's on disk right now.
+            let rel = record.path.strip_prefix(&format!("{}/", root.path)).unwrap();
+            let on_disk = dir.path().join(rel).symlink_metadata().unwrap().ino();
+            assert_eq!(record.new_inode, Some(on_disk));
+        }
+
         // Decompress back.
         let (state, summary) = execute(
             &catalog,
@@ -790,6 +913,9 @@ mod tests {
             bytes_done: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            audit: Mutex::new(Vec::new()),
+            audit_algorithm: Some("lzfse".into()),
+            open_files: RwLock::new(None),
         });
 
         // Mixed file batch: the Chrome path is dropped, the rest proceeds.
@@ -801,6 +927,13 @@ mod tests {
         let sanitized = sanitize_unit(&unit, &protected, &shared).expect("kept paths remain");
         assert_eq!(sanitized, WorkUnit::Files(vec![ok]));
         assert_eq!(shared.skipped.load(Ordering::Relaxed), 1);
+        // The drop left an audit row with the protected-skip reason.
+        {
+            let audit = shared.audit.lock().unwrap();
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0].action, "skipped");
+            assert!(audit[0].reason.as_deref().unwrap().contains("protected"));
+        }
         assert!(events.try_iter().any(|e| matches!(
             e,
             Event::FileSkipped { reason, .. } if reason.contains("protected")

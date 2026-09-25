@@ -1,11 +1,12 @@
 //! Thin wrappers over the syscalls the engine needs: `statfs` for volume
 //! identity/capacity/fs-type, and a power-source probe for the scheduler gates.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// `SF_DATALESSFAULT` from `sys/stat.h`: the file's content lives elsewhere
@@ -159,6 +160,79 @@ fn parse_low_power_mode(text: &str) -> bool {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Open-file snapshot (audit support)
+// ---------------------------------------------------------------------------
+
+/// `struct vnode_fdinfowithpath` from sys/proc_info.h: 24-byte proc_fileinfo,
+/// 152-byte vnode_info, then the path. Only the path is read, so the leading
+/// fields stay as opaque bytes (total size 1200, matching
+/// PROC_PIDFDVNODEPATHINFO).
+#[repr(C)]
+struct VnodeFdInfoWithPath {
+    _proc_fileinfo: [u8; 24],
+    _vnode_info: [u8; 152],
+    vip_path: [libc::c_char; libc::PATH_MAX as usize],
+}
+
+impl Default for VnodeFdInfoWithPath {
+    fn default() -> Self {
+        Self {
+            _proc_fileinfo: [0; 24],
+            _vnode_info: [0; 152],
+            vip_path: [0; libc::PATH_MAX as usize],
+        }
+    }
+}
+
+impl libproc::libproc::file_info::PIDFDInfo for VnodeFdInfoWithPath {
+    fn flavor() -> libproc::libproc::file_info::PIDFDInfoFlavor {
+        libproc::libproc::file_info::PIDFDInfoFlavor::VNodePathInfo
+    }
+}
+
+/// Best-effort snapshot of every file path currently held open by processes
+/// this user can inspect. Used by the audit trail's "open at preflight"
+/// signal — a *hint*, never a safety decision (design: database safety is
+/// transaction-scoped, not file-scoped). Returns None when process listing
+/// fails entirely.
+pub fn open_file_paths() -> Option<HashSet<PathBuf>> {
+    use libproc::libproc::file_info::{pidfdinfo, ListFDs, ProcFDType};
+    use libproc::libproc::proc_pid::listpidinfo;
+    use libproc::processes::{pids_by_type, ProcFilter};
+
+    let pids = pids_by_type(ProcFilter::All).ok()?;
+    let mut open = HashSet::new();
+    for pid in pids {
+        if pid == 0 {
+            continue;
+        }
+        let pid = pid as i32;
+        // Processes we can't inspect (other users, entitled system daemons)
+        // are silently skipped; their files can't be ours to compress anyway.
+        let Ok(fds) = listpidinfo::<ListFDs>(pid, 4096) else {
+            continue;
+        };
+        for fd in fds {
+            if fd.proc_fdtype != ProcFDType::VNode as u32 {
+                continue;
+            }
+            let Ok(info) = pidfdinfo::<VnodeFdInfoWithPath>(pid, fd.proc_fd) else {
+                continue;
+            };
+            // SAFETY: the kernel null-terminates vip_path.
+            let path = unsafe { CStr::from_ptr(info.vip_path.as_ptr()) };
+            let bytes = path.to_bytes();
+            if !bytes.is_empty() {
+                open.insert(PathBuf::from(
+                    std::ffi::OsStr::from_bytes(bytes).to_os_string(),
+                ));
+            }
+        }
+    }
+    Some(open)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +270,20 @@ mod tests {
     fn live_probes_do_not_panic() {
         let _ = thermal_ok();
         let _ = low_power_mode();
+    }
+
+    /// The snapshot must see files our own process holds open.
+    #[test]
+    fn open_file_snapshot_sees_own_files() {
+        let file = tempfile::NamedTempFile::new_in("/private/tmp").unwrap();
+        let path = file.path().canonicalize().unwrap();
+        let snapshot = open_file_paths().expect("snapshot available");
+        assert!(
+            snapshot.contains(&path),
+            "snapshot ({} entries) misses our own open file {}",
+            snapshot.len(),
+            path.display()
+        );
     }
 
     #[test]

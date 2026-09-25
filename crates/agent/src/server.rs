@@ -1,7 +1,7 @@
 use cider_engine::{Engine, EngineError};
 use cider_ipc::{
-    error_codes, methods, CatalogQueryParams, HistoryParams, JobIdParams, JobOp, JobTrigger,
-    JobsStartParams, Notification, Request, Response, RootIdParams, RootsAddParams,
+    error_codes, methods, AuditListParams, CatalogQueryParams, HistoryParams, JobIdParams, JobOp,
+    JobTrigger, JobsStartParams, Notification, Request, Response, RootIdParams, RootsAddParams,
     RootsUpdateParams, RpcError, RulesSetParams, RunIdParams, VolumesMeasureParams,
 };
 use serde_json::Value;
@@ -134,6 +134,14 @@ fn dispatch(
         methods::HISTORY_ERRORS => {
             let p: RunIdParams = parse(params)?;
             to_ok(engine.history_errors(p.run_id).map_err(app_err)?)
+        }
+        methods::AUDIT_LIST => {
+            let p: AuditListParams = parse(params)?;
+            to_ok(
+                engine
+                    .audit_list(p.run_id, p.action.as_deref(), p.limit)
+                    .map_err(app_err)?,
+            )
         }
         methods::CATALOG_QUERY => {
             let p: CatalogQueryParams = parse(params)?;

@@ -21,6 +21,7 @@ pub mod methods {
     pub const HISTORY_RUNS: &str = "history.runs";
     pub const HISTORY_SNAPSHOTS: &str = "history.snapshots";
     pub const HISTORY_ERRORS: &str = "history.errors";
+    pub const AUDIT_LIST: &str = "audit.list";
     pub const CATALOG_QUERY: &str = "catalog.query";
     pub const CATALOG_RESCAN: &str = "catalog.rescan";
     pub const VOLUMES_LIST: &str = "volumes.list";
@@ -276,6 +277,37 @@ fn default_history_limit() -> u32 {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RunIdParams {
     pub run_id: i64,
+}
+
+/// One row of the compression audit trail: every file replacement (with old
+/// and new inode), every safety skip, and every error.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct AuditRecord {
+    pub id: i64,
+    pub run_id: i64,
+    pub root_id: Option<i64>,
+    pub at: i64,
+    pub path: String,
+    pub action: String,
+    pub reason: Option<String>,
+    pub old_inode: Option<u64>,
+    pub new_inode: Option<u64>,
+    pub size: Option<u64>,
+    pub algorithm: Option<String>,
+    pub policy_version: u32,
+    pub db_marker: bool,
+    pub open_at_preflight: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct AuditListParams {
+    #[serde(default)]
+    pub run_id: Option<i64>,
+    /// Filter: "replaced" | "skipped" | "error".
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default = "default_history_limit")]
+    pub limit: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]

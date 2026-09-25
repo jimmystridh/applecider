@@ -3,8 +3,8 @@
 //! in through the Progress callbacks.
 
 use cider_ipc::{
-    CatalogQueryParams, DirUsage, Entry, EntryState, JobTrigger, Root, RootSettings, RootStats,
-    Rule, RunErrorRecord, RunRecord, RunSummary, SnapshotRecord, VolumeSnapshot,
+    AuditRecord, CatalogQueryParams, DirUsage, Entry, EntryState, JobTrigger, Root, RootSettings,
+    RootStats, Rule, RunErrorRecord, RunRecord, RunSummary, SnapshotRecord, VolumeSnapshot,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -73,6 +73,23 @@ CREATE TABLE IF NOT EXISTS snapshots (
     logical_bytes  INTEGER NOT NULL,
     physical_bytes INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_log (
+    id           INTEGER PRIMARY KEY,
+    run_id       INTEGER NOT NULL,
+    root_id      INTEGER,
+    at           INTEGER NOT NULL,
+    path         TEXT NOT NULL,
+    action       TEXT NOT NULL CHECK (action IN ('replaced','skipped','error')),
+    reason       TEXT,
+    old_inode    INTEGER,
+    new_inode    INTEGER,
+    size         INTEGER,
+    algorithm    TEXT,
+    policy_version INTEGER NOT NULL,
+    db_marker    INTEGER NOT NULL DEFAULT 0,
+    open_at_preflight INTEGER
+);
+CREATE INDEX IF NOT EXISTS audit_by_run ON audit_log(run_id);
 CREATE TABLE IF NOT EXISTS volume_snapshots (
     mount_point      TEXT NOT NULL,
     taken_at         INTEGER NOT NULL,
@@ -137,6 +154,24 @@ pub struct CandidateFile {
     pub rel_path: String,
     pub size: u64,
     pub mtime_ns: i64,
+}
+
+/// One audit-trail entry awaiting insertion (`at` and `policy_version` are
+/// stamped at write time).
+#[derive(Debug, Clone)]
+pub struct AuditRow {
+    pub run_id: i64,
+    pub root_id: Option<i64>,
+    pub path: String,
+    /// 'replaced' | 'skipped' | 'error'
+    pub action: &'static str,
+    pub reason: Option<String>,
+    pub old_inode: Option<u64>,
+    pub new_inode: Option<u64>,
+    pub size: Option<u64>,
+    pub algorithm: Option<String>,
+    pub db_marker: bool,
+    pub open_at_preflight: Option<bool>,
 }
 
 impl Catalog {
@@ -541,6 +576,87 @@ impl Catalog {
         Ok(())
     }
 
+    // -- audit trail (incident P2) -------------------------------------------
+
+    pub fn insert_audit_batch(&self, rows: &[AuditRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO audit_log
+                   (run_id, root_id, at, path, action, reason, old_inode, new_inode,
+                    size, algorithm, policy_version, db_marker, open_at_preflight)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            let at = now_secs();
+            for row in rows {
+                stmt.execute(params![
+                    row.run_id,
+                    row.root_id,
+                    at,
+                    row.path,
+                    row.action,
+                    row.reason,
+                    row.old_inode.map(|i| i as i64),
+                    row.new_inode.map(|i| i as i64),
+                    row.size.map(|s| s as i64),
+                    row.algorithm,
+                    crate::protected::POLICY_VERSION,
+                    row.db_marker,
+                    row.open_at_preflight,
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn list_audit(
+        &self,
+        run_id: Option<i64>,
+        action: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<AuditRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, root_id, at, path, action, reason, old_inode, new_inode,
+                    size, algorithm, policy_version, db_marker, open_at_preflight
+             FROM audit_log
+             WHERE (?1 IS NULL OR run_id = ?1) AND (?2 IS NULL OR action = ?2)
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![run_id, action, limit], |row| {
+            Ok(AuditRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                root_id: row.get(2)?,
+                at: row.get(3)?,
+                path: row.get(4)?,
+                action: row.get(5)?,
+                reason: row.get(6)?,
+                old_inode: row.get::<_, Option<i64>>(7)?.map(|i| i as u64),
+                new_inode: row.get::<_, Option<i64>>(8)?.map(|i| i as u64),
+                size: row.get::<_, Option<i64>>(9)?.map(|s| s as u64),
+                algorithm: row.get(10)?,
+                policy_version: row.get(11)?,
+                db_marker: row.get(12)?,
+                open_at_preflight: row.get(13)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Drop audit rows older than the retention window.
+    pub fn prune_audit(&self, older_than_secs: i64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM audit_log WHERE at < ?1",
+            [now_secs() - older_than_secs],
+        )
+    }
+
     /// Crash recovery (design §9): runs left 'running' by a dead agent are
     /// closed out as 'interrupted' at startup. Files are safe either way —
     /// the library's atomicity guarantees that — this is bookkeeping.
@@ -902,6 +1018,58 @@ mod tests {
             ..Default::default()
         };
         catalog.finish_run(run_id, "finished", &summary).unwrap();
+    }
+
+    #[test]
+    fn audit_round_trip_and_prune() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        let rows = vec![
+            AuditRow {
+                run_id: 7,
+                root_id: Some(1),
+                path: "/x/a.txt".into(),
+                action: "replaced",
+                reason: None,
+                old_inode: Some(100),
+                new_inode: Some(200),
+                size: Some(4096),
+                algorithm: Some("lzfse".into()),
+                db_marker: false,
+                open_at_preflight: Some(false),
+            },
+            AuditRow {
+                run_id: 7,
+                root_id: Some(1),
+                path: "/x/Chrome/History".into(),
+                action: "skipped",
+                reason: Some("protected: live application data".into()),
+                old_inode: Some(300),
+                new_inode: None,
+                size: None,
+                algorithm: Some("lzfse".into()),
+                db_marker: false,
+                open_at_preflight: Some(true),
+            },
+        ];
+        catalog.insert_audit_batch(&rows).unwrap();
+
+        let all = catalog.list_audit(Some(7), None, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        let replaced = catalog.list_audit(Some(7), Some("replaced"), 10).unwrap();
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].old_inode, Some(100));
+        assert_eq!(replaced[0].new_inode, Some(200));
+        assert_eq!(replaced[0].policy_version, crate::protected::POLICY_VERSION);
+        let skipped = catalog.list_audit(None, Some("skipped"), 10).unwrap();
+        assert_eq!(skipped[0].open_at_preflight, Some(true));
+        assert_eq!(
+            skipped[0].reason.as_deref(),
+            Some("protected: live application data")
+        );
+
+        // Nothing is old enough to prune yet; everything is with 0 retention.
+        assert_eq!(catalog.prune_audit(3600).unwrap(), 0);
+        assert_eq!(catalog.prune_audit(-1).unwrap(), 2);
     }
 
     #[test]

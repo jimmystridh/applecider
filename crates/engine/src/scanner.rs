@@ -31,7 +31,7 @@ pub const DB_MARKER_REASON: &str = "inside a live database directory (LevelDB/SQ
 /// Directory listings containing these names are live transactional stores;
 /// the whole directory is skipped as a unit (defense in depth — the primary
 /// boundary is the protected-path layer).
-fn is_db_marker(name: &str) -> bool {
+pub fn is_db_marker(name: &str) -> bool {
     name == "CURRENT"
         || name == "LOCK"
         || name.starts_with("MANIFEST-")

@@ -19,6 +19,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 globset = "0.4"
 notify = "8.2.0"
+libproc = "0.14.11"
 
 [dev-dependencies]
 tempfile = { workspace = true }

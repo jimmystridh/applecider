@@ -24,6 +24,7 @@ USAGE:
   cider decompress <root_id> [--wait] start a decompress job
   cider migrate <root_id> [--wait]    re-compress with current settings (algorithm change)
   cider history [root_id]             recent runs
+  cider audit [run_id] [action]       audit trail (action: replaced|skipped|error)
   cider rules <root_id>               list selection rules
   cider measure <mount> [--wait]      measure a volume (e.g. /)
   cider volumes                       list volumes with latest snapshots
@@ -247,6 +248,20 @@ fn run() -> Result<(), String> {
                 params["root_id"] = json!(parse_i64(id)?);
             }
             pretty(&client.request(methods::HISTORY_RUNS, params)?);
+        }
+        ("audit", run_or_action, action) => {
+            let mut params = json!({ "limit": 100 });
+            match run_or_action {
+                Some(s) if s.parse::<i64>().is_ok() => {
+                    params["run_id"] = json!(parse_i64(s)?);
+                    if let Some(action) = action {
+                        params["action"] = json!(action);
+                    }
+                }
+                Some(s) => params["action"] = json!(s),
+                None => {}
+            }
+            pretty(&client.request(methods::AUDIT_LIST, params)?);
         }
         ("rules", Some(id), _) => {
             pretty(&client.request(methods::RULES_LIST, json!({ "root_id": parse_i64(id)? }))?);

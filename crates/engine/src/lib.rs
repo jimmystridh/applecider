@@ -104,6 +104,8 @@ impl Engine {
                 tracing::info!("closed {orphaned} run(s) interrupted by a previous shutdown");
             }
         }
+        // Audit retention: 90 days is plenty to diagnose an incident.
+        let _ = catalog.prune_audit(90 * 24 * 3600);
         // Safety-policy catch-up: rows scanned under an older policy may
         // still be Ready inside now-protected paths; neutralize them before
         // any job can plan from them.
@@ -539,6 +541,15 @@ impl Engine {
 
     pub fn rules_list(&self, root_id: i64) -> EngineResult<Vec<Rule>> {
         Ok(self.catalog.get_rules(root_id)?)
+    }
+
+    pub fn audit_list(
+        &self,
+        run_id: Option<i64>,
+        action: Option<&str>,
+        limit: u32,
+    ) -> EngineResult<Vec<cider_ipc::AuditRecord>> {
+        Ok(self.catalog.list_audit(run_id, action, limit.min(5000))?)
     }
 
     // -- volumes & status -----------------------------------------------------
