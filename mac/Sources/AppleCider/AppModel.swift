@@ -57,6 +57,8 @@ final class AppModel: ObservableObject {
 
     @Published var agentServiceStatus: String = "not registered"
 
+    private static let agentPlist = "se.stridh.applecider.agent.plist"
+
     /// Register the bundled agent as a launchd LaunchAgent (design M3): it
     /// then starts at login and is restarted on crash, so scheduled sweeps
     /// survive reboots. Child-process spawning remains the fallback.
@@ -65,7 +67,7 @@ final class AppModel: ObservableObject {
             agentServiceStatus = "dev build (child process)"
             return
         }
-        let service = SMAppService.agent(plistName: "se.stridh.applecider.agent.plist")
+        let service = SMAppService.agent(plistName: Self.agentPlist)
         switch service.status {
         case .enabled:
             agentServiceStatus = "runs at login"
@@ -84,6 +86,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// An enabled registration whose agent isn't answering was likely made by
+    /// a build with a different code signature (every ad-hoc build differs):
+    /// launchd then refuses to spawn this build's agent. Registering again
+    /// adopts the current signature. Returns whether launchd now runs it.
+    private func reregisterAgentService() async -> Bool {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return false }
+        let service = SMAppService.agent(plistName: Self.agentPlist)
+        guard service.status == .enabled else { return false }
+        do {
+            try await service.unregister()
+            try service.register()
+        } catch {
+            agentServiceStatus = "re-registration failed (falling back to child process)"
+            return false
+        }
+        registerAgentService()
+        return service.status == .enabled
+    }
+
     func connect() async {
         registerAgentService()
         requestNotificationAuth()
@@ -98,11 +119,12 @@ final class AppModel: ObservableObject {
                 listenForEvents()
                 return
             } catch {
-                // First failure: the agent probably isn't running. Launch the
-                // copy embedded in the bundle (design M1: child-process
-                // supervision; M3 promotes this to a launchd agent).
+                // First failure: the agent probably isn't running. Refresh a
+                // stale launchd registration, or else launch the copy embedded
+                // in the bundle (design M1: child-process supervision) —
+                // never both, or two agents would race for the catalog.
                 if !launchedAgent {
-                    launchedAgent = launchBundledAgent()
+                    launchedAgent = await reregisterAgentService() || launchBundledAgent()
                 }
                 connectionError = "\(error)"
                 if !launchedAgent && attempt >= 1 {
