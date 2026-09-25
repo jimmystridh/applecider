@@ -10,6 +10,7 @@ use crate::catalog::CandidateFile;
 use crate::protected::ProtectedPaths;
 use crate::rules::EffectiveRules;
 use crate::scanner::abs_path;
+use crate::setapp::SymlinkTargets;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -90,15 +91,16 @@ pub struct Plan {
 
 /// `quiet_cutoff_ns`: files with mtime after this are left for the next sweep.
 ///
-/// `protected` shapes dispatch, not candidacy (protected files never become
-/// candidates): a directory unit hands the whole subtree to the library's own
-/// walker, so a subtree containing a protected path must never be dispatched
-/// as a directory.
+/// `protected` and `symlink_targets` shape dispatch, not candidacy (neither
+/// ever becomes a candidate): a directory unit hands the whole subtree to the
+/// library's own walker, so a subtree containing either must never be
+/// dispatched as a directory.
 pub fn plan(
     root_path: &Path,
     candidates: &[CandidateFile],
     rules: &EffectiveRules,
     protected: &ProtectedPaths,
+    symlink_targets: &SymlinkTargets,
     quiet_cutoff_ns: i64,
 ) -> Plan {
     let mut plan = Plan::default();
@@ -133,7 +135,8 @@ pub fn plan(
             && !has_stragglers
             && !rules.touches_subtree(segment)
             && eligible.len() <= DIR_UNIT_MAX_FILES
-            && protected.within(&root_path.join(segment)).is_empty();
+            && protected.within(&root_path.join(segment)).is_empty()
+            && !symlink_targets.any_within(&root_path.join(segment));
 
         if dir_unit_ok {
             plan.units.push(WorkUnit::Dir(root_path.join(segment)));
@@ -190,6 +193,7 @@ mod tests {
             &candidates,
             &EffectiveRules::empty(),
             &protected,
+            &SymlinkTargets::default(),
             1000,
         );
         assert_eq!(
@@ -199,6 +203,38 @@ mod tests {
                 PathBuf::from("/root/Library/Fonts/b.ttf"),
             ])],
             "Library group must not be a Dir unit while protected paths live under it"
+        );
+    }
+
+    /// Incident 2026-09-25: the library's walker would compress a framework
+    /// binary that SetappAgent later strips the compression flag from.
+    #[test]
+    fn subtree_with_symlink_targets_never_becomes_dir_unit() {
+        let candidates = vec![
+            candidate("Other.app/Contents/MacOS/Other", 30, 100),
+            candidate("Setapp/Tool.app/Contents/Info.plist", 20, 100),
+            candidate("Setapp/Tool.app/Contents/MacOS/Tool", 10, 100),
+        ];
+        let targets = SymlinkTargets::from([PathBuf::from(
+            "/root/Setapp/Tool.app/Contents/Frameworks/Foo.framework/Versions/A/Foo",
+        )]);
+        let plan = plan(
+            Path::new("/root"),
+            &candidates,
+            &EffectiveRules::empty(),
+            &test_protected(),
+            &targets,
+            1000,
+        );
+        assert_eq!(
+            plan.units,
+            vec![
+                WorkUnit::Dir(PathBuf::from("/root/Other.app")),
+                WorkUnit::Files(vec![
+                    PathBuf::from("/root/Setapp/Tool.app/Contents/Info.plist"),
+                    PathBuf::from("/root/Setapp/Tool.app/Contents/MacOS/Tool"),
+                ]),
+            ]
         );
     }
 
@@ -214,6 +250,7 @@ mod tests {
             &candidates,
             &EffectiveRules::empty(),
             &test_protected(),
+            &SymlinkTargets::default(),
             1000,
         );
         assert_eq!(plan.files_total, 3);
@@ -239,7 +276,14 @@ mod tests {
             candidate("proj/a.txt", 10, 100),
             candidate("proj/b.txt", 20, 100),
         ];
-        let plan = plan(Path::new("/root"), &candidates, &rules, &test_protected(), 1000);
+        let plan = plan(
+            Path::new("/root"),
+            &candidates,
+            &rules,
+            &test_protected(),
+            &SymlinkTargets::default(),
+            1000,
+        );
         assert_eq!(
             plan.units,
             vec![WorkUnit::Files(vec![
@@ -260,6 +304,7 @@ mod tests {
             &candidates,
             &EffectiveRules::empty(),
             &test_protected(),
+            &SymlinkTargets::default(),
             1000,
         );
         // hot.txt is inside the quiet window: skip it, and don't dispatch the
@@ -279,6 +324,7 @@ mod tests {
             &candidates,
             &EffectiveRules::empty(),
             &test_protected(),
+            &SymlinkTargets::default(),
             1000,
         );
         assert!(plan.units.is_empty());
@@ -295,6 +341,7 @@ mod tests {
             &candidates,
             &EffectiveRules::empty(),
             &test_protected(),
+            &SymlinkTargets::default(),
             1000,
         );
         assert_eq!(plan.units.len(), 3); // 1000 + 1000 + 500
@@ -309,6 +356,7 @@ mod tests {
             &candidates,
             &EffectiveRules::empty(),
             &test_protected(),
+            &SymlinkTargets::default(),
             1000,
         );
         assert_eq!(

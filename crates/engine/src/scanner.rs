@@ -1,11 +1,13 @@
-//! Fast-pass scan (design §4): one lstat per file, no xattr reads.
-//! Classification here is advisory — the applesauce library re-decides at job
+//! Fast-pass scan (design §4): one lstat per file; only empty files pay an
+//! xattr read (orphan check). Classification here is advisory — the applesauce library re-decides at job
 //! time and its SkipReason callbacks correct the catalog.
 
 use crate::catalog::{now_nanos, Catalog, EntryRow};
 use crate::events::Bus;
+use crate::orphans::{self, ORPHANED_REASON};
 use crate::protected::{ProtectedPaths, PROTECTED_REASON};
 use crate::rules::EffectiveRules;
+use crate::setapp::{SetappFolders, SymlinkTargets, SYMLINK_TARGET_REASON};
 use crate::sysinfo::{self, SF_DATALESS};
 use cider_ipc::{EntryState, Event, Root, RootStats};
 use std::fs::Metadata;
@@ -88,6 +90,46 @@ pub fn classify_file(
         return (EntryState::Wont, Some("other hard links exist to file"));
     }
     (EntryState::Ready, None)
+}
+
+/// `classify_file` plus the one check that needs the path: an empty-looking
+/// file may be a compressed file whose flag another app cleared.
+fn classify_path(
+    path: &Path,
+    metadata: &Metadata,
+    included: bool,
+    volume_supports_compression: bool,
+) -> (EntryState, Option<&'static str>) {
+    let classified = classify_file(metadata, included, volume_supports_compression);
+    if classified.0 == EntryState::Wont && orphans::is_orphaned(path, metadata) {
+        return (EntryState::Error, Some(ORPHANED_REASON));
+    }
+    classified
+}
+
+/// Setapp symlink targets never become candidates (incident 2026-09-25).
+pub fn demote_symlink_targets(
+    catalog: &Catalog,
+    root: &Root,
+    targets: &SymlinkTargets,
+) -> io::Result<usize> {
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let root_path = Path::new(&root.path);
+    let rels: Vec<String> = targets
+        .iter()
+        .filter_map(|target| {
+            if target == root_path {
+                Some(String::new())
+            } else {
+                rel_of(root_path, target)
+            }
+        })
+        .collect();
+    catalog
+        .mark_ready_as_wont(root.id, &rels, SYMLINK_TARGET_REASON)
+        .map_err(db_err)
 }
 
 /// Walk one directory subtree (or note a single-file root) and upsert what's
@@ -205,7 +247,7 @@ fn walk_into(
                 }
             } else {
                 let included = rules.is_included(&rel);
-                let (state, reason) = classify_file(&metadata, included, volume_supports);
+                let (state, reason) = classify_path(&path, &metadata, included, volume_supports);
                 EntryRow {
                     rel_path: rel,
                     is_dir: false,
@@ -258,7 +300,7 @@ pub fn scan_root(
         let (state, reason) = if protected.is_protected(&root_path) {
             (EntryState::Excluded, Some(PROTECTED_REASON))
         } else {
-            classify_file(&root_meta, true, volume_supports)
+            classify_path(&root_path, &root_meta, true, volume_supports)
         };
         let row = EntryRow {
             rel_path: String::new(),
@@ -293,6 +335,8 @@ pub fn scan_root(
     }
 
     catalog.prune_stale_entries(root.id, scan_id).map_err(db_err)?;
+    let targets = SetappFolders::current().symlink_targets(&root_path);
+    demote_symlink_targets(catalog, root, &targets)?;
 
     let stats = catalog.root_stats(root.id).map_err(db_err)?;
     bus.publish(Event::ScanFinished {
@@ -372,6 +416,10 @@ pub fn scan_dirs(
             .prune_stale_entries_under(root.id, &prefix, scan_id)
             .map_err(db_err)?;
     }
+    // Whole bundles, not just the dirty dirs: a target's symlink usually
+    // lives in a different directory than the target itself.
+    let targets = SetappFolders::current().symlink_targets(&root_path);
+    demote_symlink_targets(catalog, root, &targets)?;
 
     let stats = catalog.root_stats(root.id).map_err(db_err)?;
     bus.publish(Event::ScanFinished {
@@ -627,6 +675,67 @@ mod tests {
             .iter()
             .filter(|e| !e.is_dir)
             .all(|e| e.reason.as_deref() == Some(DB_MARKER_REASON)));
+    }
+
+    /// Incident 2026-09-25: a compressed file whose flag another app cleared
+    /// reads as empty; it must surface as a repairable error, not "empty".
+    #[test]
+    fn orphaned_payload_is_an_error_not_an_empty_file() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let binary = dir.path().join("Foo");
+        fs::write(&binary, vec![b'f'; 64 * 1024]).unwrap();
+        orphans::tests::compress(&binary);
+        orphans::tests::strip_compressed_flag(&binary);
+        fs::write(dir.path().join("really-empty"), b"").unwrap();
+
+        let catalog = Catalog::open_in_memory().unwrap();
+        let root = catalog
+            .add_root(dir.path().to_str().unwrap(), "o", &RootSettings::default())
+            .unwrap();
+        let stats = scan_root(
+            &catalog,
+            &Bus::new(),
+            &root,
+            &Arc::new(EffectiveRules::empty()),
+        )
+        .unwrap();
+        assert_eq!(stats.wont_files, 1, "only the genuinely empty file");
+        assert_eq!(
+            catalog
+                .files_with_reason(root.id, EntryState::Error, ORPHANED_REASON)
+                .unwrap(),
+            ["Foo"]
+        );
+    }
+
+    #[test]
+    fn setapp_symlink_targets_are_demoted() {
+        let (_dir, setapp) = crate::setapp::tests::setapp_fixture();
+        let catalog = Catalog::open_in_memory().unwrap();
+        let root = catalog
+            .add_root(setapp.to_str().unwrap(), "setapp", &RootSettings::default())
+            .unwrap();
+        let rules = Arc::new(EffectiveRules::empty());
+        let stats = scan_root(&catalog, &Bus::new(), &root, &rules).unwrap();
+        assert_eq!(stats.ready_files, 3);
+
+        let targets = SetappFolders::at(vec![setapp.clone()]).symlink_targets(&setapp);
+        assert_eq!(demote_symlink_targets(&catalog, &root, &targets).unwrap(), 1);
+        let ready = catalog.candidate_files(root.id, EntryState::Ready).unwrap();
+        let ready: Vec<_> = ready.iter().map(|c| c.rel_path.as_str()).collect();
+        assert_eq!(
+            ready,
+            [
+                "Tool.app/Contents/Frameworks/Foo.framework/Versions/A/Resources/Info.plist",
+                "Tool.app/Contents/MacOS/Tool",
+            ]
+        );
+        assert_eq!(
+            catalog
+                .files_with_reason(root.id, EntryState::Wont, SYMLINK_TARGET_REASON)
+                .unwrap(),
+            ["Tool.app/Contents/Frameworks/Foo.framework/Versions/A/Foo"]
+        );
     }
 
     #[test]

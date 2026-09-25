@@ -5,11 +5,13 @@
 pub mod catalog;
 pub mod events;
 pub mod executor;
+pub mod orphans;
 pub mod planner;
 pub mod protected;
 pub mod rules;
 pub mod scanner;
 pub mod scheduler;
+pub mod setapp;
 pub mod sysinfo;
 pub mod volume;
 pub mod watcher;

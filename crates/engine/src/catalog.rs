@@ -390,6 +390,46 @@ impl Catalog {
         )
     }
 
+    /// Demote these rows to Wont if they are Ready; other states (compressed,
+    /// error, …) are left for their own handling.
+    pub fn mark_ready_as_wont(
+        &self,
+        root_id: i64,
+        rel_paths: &[String],
+        reason: &str,
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE entries SET state = 'wont', reason = ?3
+                 WHERE root_id = ?1 AND rel_path = ?2 AND state = 'ready'",
+            )?;
+            for rel in rel_paths {
+                changed += stmt.execute(params![root_id, rel, reason])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn files_with_reason(
+        &self,
+        root_id: i64,
+        state: EntryState,
+        reason: &str,
+    ) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT rel_path FROM entries
+             WHERE root_id = ?1 AND is_dir = 0 AND state = ?2 AND reason = ?3
+             ORDER BY rel_path",
+        )?;
+        let rows = stmt.query_map(params![root_id, state_str(state), reason], |row| row.get(0))?;
+        rows.collect()
+    }
+
     /// Scoped variant for incremental scans: prunes only rows at or under
     /// `rel_prefix`.
     pub fn prune_stale_entries_under(
@@ -994,6 +1034,51 @@ mod tests {
         let ready = catalog.candidate_files(root.id, EntryState::Ready).unwrap();
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].rel_path, "Chromium-lookalike/file");
+    }
+
+    #[test]
+    fn mark_ready_as_wont_leaves_other_states_alone() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        let root = catalog
+            .add_root("/tmp/x", "x", &RootSettings::default())
+            .unwrap();
+        let row = |rel: &str, state, reason: Option<&str>| EntryRow {
+            rel_path: rel.into(),
+            is_dir: false,
+            size: 100,
+            mtime_ns: 1,
+            on_disk_size: 100,
+            state,
+            reason: reason.map(str::to_owned),
+        };
+        let rows = vec![
+            row("ready", EntryState::Ready, None),
+            row("compressed", EntryState::Compressed, None),
+            row("orphan", EntryState::Error, Some("flag cleared")),
+            row("other", EntryState::Ready, None),
+        ];
+        catalog.upsert_entries(root.id, &rows, 10).unwrap();
+
+        let paths = ["ready", "compressed", "orphan", "missing"].map(String::from);
+        let changed = catalog
+            .mark_ready_as_wont(root.id, &paths, "symlink target")
+            .unwrap();
+        assert_eq!(changed, 1);
+        let ready = catalog.candidate_files(root.id, EntryState::Ready).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].rel_path, "other");
+        assert_eq!(
+            catalog
+                .files_with_reason(root.id, EntryState::Wont, "symlink target")
+                .unwrap(),
+            ["ready"]
+        );
+        assert_eq!(
+            catalog
+                .files_with_reason(root.id, EntryState::Error, "flag cleared")
+                .unwrap(),
+            ["orphan"]
+        );
     }
 
     #[test]

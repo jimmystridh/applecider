@@ -57,7 +57,9 @@ pub const PROTECTED_REASON: &str = "protected: live application data";
 /// incident analysis can tell which rules were in force at the time.
 /// Bump when `HOME_PROTECTED`, the db-marker patterns, or enforcement
 /// boundaries change.
-pub const POLICY_VERSION: u32 = 1;
+///
+/// 2: Setapp symlink targets are never compressed (`setapp`).
+pub const POLICY_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct ProtectedPaths {

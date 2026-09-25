@@ -5,9 +5,11 @@
 
 use crate::catalog::{now_nanos, AuditRow, Catalog};
 use crate::events::Bus;
+use crate::orphans::{self, ORPHANED_REASON};
 use crate::planner::{self, WorkUnit};
 use crate::protected::{ProtectedPaths, PROTECTED_REASON};
 use crate::scanner;
+use crate::setapp::{SetappFolders, SymlinkTargets, SYMLINK_TARGET_REASON};
 use crate::sysinfo;
 use applesauce::compressor::Kind;
 use applesauce::progress::{Progress as ApProgress, SkipReason, Task as ApTask};
@@ -15,6 +17,7 @@ use cider_ipc::{
     Algorithm, EntryState, Event, JobOp, JobProgress, JobState, JobTrigger, Root, RunSummary,
 };
 use std::collections::HashSet;
+use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -118,6 +121,31 @@ struct BridgeShared {
 }
 
 impl BridgeShared {
+    fn new(
+        job_id: u64,
+        run_id: i64,
+        root: &Root,
+        catalog: &Arc<Catalog>,
+        bus: &Bus,
+        audit_algorithm: Option<String>,
+    ) -> Self {
+        Self {
+            job_id,
+            run_id,
+            root_id: root.id,
+            root_path: PathBuf::from(&root.path),
+            catalog: Arc::clone(catalog),
+            bus: bus.clone(),
+            files_done: AtomicU64::new(0),
+            bytes_done: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            audit: Mutex::new(Vec::new()),
+            audit_algorithm,
+            open_files: RwLock::new(None),
+        }
+    }
+
     fn push_audit(&self, row: AuditRow) {
         self.audit.lock().unwrap().push(row);
     }
@@ -371,36 +399,42 @@ fn kind_of(algorithm: Algorithm) -> Kind {
     }
 }
 
-/// Drop protected paths from a work unit before it reaches the library.
-/// Dropped paths are recorded in the catalog and surfaced as skips. Returns
-/// None when nothing in the unit is allowed to proceed.
+/// Drop protected paths and Setapp symlink targets from a work unit before it
+/// reaches the library. Dropped paths are recorded in the catalog and
+/// surfaced as skips. Returns None when nothing in the unit may proceed.
 fn sanitize_unit(
     unit: &WorkUnit,
     protected: &ProtectedPaths,
+    symlink_targets: &SymlinkTargets,
     shared: &Arc<BridgeShared>,
 ) -> Option<WorkUnit> {
-    let report_dropped = |path: &Path| {
+    let report_dropped = |path: &Path, state: EntryState, reason: &str| {
         shared.skipped.fetch_add(1, Ordering::Relaxed);
-        shared.mark_entry(path, EntryState::Excluded, Some(PROTECTED_REASON));
+        shared.mark_entry(path, state, Some(reason));
         let mut row = shared.audit_row(path, "skipped");
-        row.reason = Some(PROTECTED_REASON.to_owned());
+        row.reason = Some(reason.to_owned());
         row.old_inode = path.symlink_metadata().ok().map(|m| m.ino());
         shared.push_audit(row);
         shared.bus.publish(Event::FileSkipped {
             job_id: shared.job_id,
             path: path.to_string_lossy().into_owned(),
-            reason: PROTECTED_REASON.to_owned(),
+            reason: reason.to_owned(),
         });
-        tracing::warn!(
-            "protected path reached the executor and was dropped: {}",
-            path.display()
-        );
+        tracing::warn!("{reason}: reached the executor and was dropped: {}", path.display());
     };
+    let drop_protected = |path: &Path| report_dropped(path, EntryState::Excluded, PROTECTED_REASON);
+    let drop_target = |path: &Path| report_dropped(path, EntryState::Wont, SYMLINK_TARGET_REASON);
 
     match unit {
         WorkUnit::Dir(dir) => {
             if protected.is_protected(dir) || !protected.within(dir).is_empty() {
-                report_dropped(dir);
+                drop_protected(dir);
+                None
+            } else if symlink_targets.any_within(dir) {
+                symlink_targets
+                    .iter()
+                    .filter(|target| target.starts_with(dir))
+                    .for_each(drop_target);
                 None
             } else {
                 Some(unit.clone())
@@ -410,7 +444,12 @@ fn sanitize_unit(
             let (kept, dropped): (Vec<&PathBuf>, Vec<&PathBuf>) =
                 paths.iter().partition(|p| !protected.is_protected(p));
             for path in dropped {
-                report_dropped(path);
+                drop_protected(path);
+            }
+            let (kept, dropped): (Vec<&PathBuf>, Vec<&PathBuf>) =
+                kept.into_iter().partition(|p| !symlink_targets.contains(p));
+            for path in dropped {
+                drop_target(path);
             }
             if kept.is_empty() {
                 None
@@ -419,6 +458,56 @@ fn sanitize_unit(
             }
         }
     }
+}
+
+/// Undo other apps' damage before new work (incident 2026-09-25): restore
+/// orphaned payloads, then decompress Setapp symlink targets so SetappAgent's
+/// next pass has no compression flag to strip.
+fn repair(
+    compressor: &mut applesauce::FileCompressor,
+    bridge: &EventBridge,
+    verify: bool,
+    orphaned: &[String],
+    symlink_targets: &SymlinkTargets,
+) {
+    let shared = &bridge.shared;
+    for rel in orphaned {
+        let path = scanner::abs_path(&shared.root_path, rel);
+        match orphans::restore(&path) {
+            Ok(size) => {
+                tracing::warn!(
+                    "restored the compression flag another app cleared ({size} bytes): {}",
+                    path.display()
+                );
+                let on_disk = path.symlink_metadata().ok().map(|m| scanner::on_disk_size(&m));
+                let _ = shared.catalog.update_entry_state(
+                    shared.root_id,
+                    rel,
+                    EntryState::Compressed,
+                    None,
+                    on_disk,
+                );
+            }
+            Err(e) => bridge.error(&path, &format!("cannot restore compression flag: {e}")),
+        }
+    }
+
+    let at_risk: Vec<&Path> = symlink_targets.iter().filter(|p| is_compressed(p)).collect();
+    if at_risk.is_empty() {
+        return;
+    }
+    tracing::warn!("decompressing {} Setapp symlink target(s)", at_risk.len());
+    compressor.recursive_decompress(at_risk.iter().copied(), false, bridge, verify);
+    for path in at_risk {
+        if !is_compressed(path) {
+            shared.mark_entry(path, EntryState::Wont, Some(SYMLINK_TARGET_REASON));
+        }
+    }
+}
+
+fn is_compressed(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.st_flags() & libc::UF_COMPRESSED != 0)
 }
 
 /// Run a compress/decompress/migrate job for a root. Blocking; called from
@@ -472,6 +561,11 @@ pub fn execute(
     };
     let protected = ProtectedPaths::current()
         .unwrap_or_else(|| ProtectedPaths::from_home(Path::new("/nonexistent")));
+    let symlink_targets = SetappFolders::current().symlink_targets(&root_path);
+    let orphaned = catalog
+        .files_with_reason(root.id, EntryState::Error, ORPHANED_REASON)
+        .unwrap_or_default();
+    let needs_repair = !orphaned.is_empty() || symlink_targets.iter().any(is_compressed);
     let candidates = catalog
         .candidate_files(root.id, candidate_state)
         .unwrap_or_default();
@@ -480,13 +574,20 @@ pub fn execute(
         // Migration needs exact per-unit byte accounting for the free-space
         // preflight, so it always uses explicit file batches.
         JobOp::Migrate => planner::plan_file_batches(&root_path, &candidates, &rules, quiet_cutoff),
-        _ => planner::plan(&root_path, &candidates, &rules, &protected, quiet_cutoff),
+        _ => planner::plan(
+            &root_path,
+            &candidates,
+            &rules,
+            &protected,
+            &symlink_targets,
+            quiet_cutoff,
+        ),
     };
 
     // Incremental sweeps that found nothing to do finish quietly — no run
     // record, no snapshot — so continuous mode doesn't fill History with
     // zero-file runs (its own compression writes re-dirty watched dirs once).
-    if incremental && plan.units.is_empty() {
+    if incremental && plan.units.is_empty() && !needs_repair {
         let summary = RunSummary::default();
         bus.publish(Event::JobFinished {
             job_id,
@@ -509,23 +610,21 @@ pub fn execute(
         ),
         _ => None,
     };
-    let shared = Arc::new(BridgeShared {
+    let shared = Arc::new(BridgeShared::new(
         job_id,
         run_id,
-        root_id: root.id,
-        root_path: root_path.clone(),
-        catalog: Arc::clone(catalog),
-        bus: bus.clone(),
-        files_done: AtomicU64::new(0),
-        bytes_done: AtomicU64::new(0),
-        skipped: AtomicU64::new(0),
-        errors: AtomicU64::new(0),
-        audit: Mutex::new(Vec::new()),
+        root,
+        catalog,
+        bus,
         audit_algorithm,
-        open_files: RwLock::new(None),
-    });
+    ));
     let bridge = EventBridge {
         shared: Arc::clone(&shared),
+    };
+    // Repairs decompress, whatever the job's op: their audit rows carry no
+    // target algorithm.
+    let repair_bridge = EventBridge {
+        shared: Arc::new(BridgeShared::new(job_id, run_id, root, catalog, bus, None)),
     };
 
     let mut summary = RunSummary {
@@ -543,6 +642,19 @@ pub fn execute(
 
     let mut open_snapshot_taken: Option<Instant> = None;
 
+    if needs_repair && control.checkpoint() {
+        *repair_bridge.shared.open_files.write().unwrap() =
+            sysinfo::open_file_paths().map(Arc::new);
+        repair(
+            &mut compressor,
+            &repair_bridge,
+            root.settings.verify,
+            &orphaned,
+            &symlink_targets,
+        );
+        repair_bridge.shared.flush_audit();
+    }
+
     for unit in &plan.units {
         if !control.checkpoint() {
             cancelled = true;
@@ -558,7 +670,7 @@ pub fn execute(
         // reach the library, no matter what the catalog or planner said.
         // This is what makes stale catalog rows and future scanner
         // regressions harmless.
-        let unit = match sanitize_unit(unit, &protected, &shared) {
+        let unit = match sanitize_unit(unit, &protected, &symlink_targets, &shared) {
             Some(unit) => unit,
             None => continue, // entire unit was protected
         };
@@ -674,8 +786,10 @@ pub fn execute(
     // stragglers a moment, then flush.
     std::thread::sleep(Duration::from_millis(100));
     shared.flush_audit();
+    repair_bridge.shared.flush_audit();
     summary.files_skipped = shared.skipped.load(Ordering::Relaxed);
-    summary.error_count = shared.errors.load(Ordering::Relaxed);
+    summary.error_count = shared.errors.load(Ordering::Relaxed)
+        + repair_bridge.shared.errors.load(Ordering::Relaxed);
 
     let state = if cancelled {
         JobState::Cancelled
@@ -706,7 +820,6 @@ mod tests {
     use crate::catalog::Catalog;
     use cider_ipc::RootSettings;
     use std::fs;
-    use std::os::macos::fs::MetadataExt as _;
     use std::time::Duration;
 
     fn wait_for_state(control: &JobControl, want: JobState) {
@@ -924,7 +1037,7 @@ mod tests {
         );
         let ok = PathBuf::from("/root/Documents/fine.txt");
         let unit = WorkUnit::Files(vec![chrome.clone(), ok.clone()]);
-        let sanitized = sanitize_unit(&unit, &protected, &shared).expect("kept paths remain");
+        let sanitized = sanitize_unit(&unit, &protected, &SymlinkTargets::default(), &shared).expect("kept paths remain");
         assert_eq!(sanitized, WorkUnit::Files(vec![ok]));
         assert_eq!(shared.skipped.load(Ordering::Relaxed), 1);
         // The drop left an audit row with the protected-skip reason.
@@ -941,15 +1054,109 @@ mod tests {
 
         // A directory unit containing a protected path is refused whole.
         let unit = WorkUnit::Dir(PathBuf::from("/root/Library"));
-        assert!(sanitize_unit(&unit, &protected, &shared).is_none());
+        assert!(sanitize_unit(&unit, &protected, &SymlinkTargets::default(), &shared).is_none());
 
         // Fully protected file batch → nothing to do.
         let unit = WorkUnit::Files(vec![chrome]);
-        assert!(sanitize_unit(&unit, &protected, &shared).is_none());
+        assert!(sanitize_unit(&unit, &protected, &SymlinkTargets::default(), &shared).is_none());
 
         // Untouched units pass through unchanged.
         let unit = WorkUnit::Dir(PathBuf::from("/root/Documents"));
-        assert_eq!(sanitize_unit(&unit, &protected, &shared), Some(unit));
+        assert_eq!(sanitize_unit(&unit, &protected, &SymlinkTargets::default(), &shared), Some(unit));
+    }
+
+    #[test]
+    fn sanitize_unit_drops_setapp_symlink_targets() {
+        let catalog = Arc::new(Catalog::open_in_memory().unwrap());
+        let root = catalog
+            .add_root("/root", "r", &RootSettings::default())
+            .unwrap();
+        let shared = Arc::new(BridgeShared::new(9, 0, &root, &catalog, &Bus::new(), None));
+        let protected = ProtectedPaths::from_home(Path::new("/nonexistent-home"));
+        let target =
+            PathBuf::from("/root/Setapp/Tool.app/Contents/Frameworks/Foo.framework/Versions/A/Foo");
+        let targets = SymlinkTargets::from([target.clone()]);
+
+        let tool = PathBuf::from("/root/Setapp/Tool.app/Contents/MacOS/Tool");
+        let unit = WorkUnit::Files(vec![target, tool.clone()]);
+        assert_eq!(
+            sanitize_unit(&unit, &protected, &targets, &shared),
+            Some(WorkUnit::Files(vec![tool]))
+        );
+        // The library's walker must never be handed a directory holding one.
+        let unit = WorkUnit::Dir(PathBuf::from("/root/Setapp"));
+        assert!(sanitize_unit(&unit, &protected, &targets, &shared).is_none());
+        let unit = WorkUnit::Dir(PathBuf::from("/root/Other.app"));
+        assert_eq!(
+            sanitize_unit(&unit, &protected, &targets, &shared),
+            Some(unit)
+        );
+
+        assert_eq!(shared.skipped.load(Ordering::Relaxed), 2);
+        let audit = shared.audit.lock().unwrap();
+        assert!(audit
+            .iter()
+            .all(|row| row.reason.as_deref() == Some(SYMLINK_TARGET_REASON)));
+    }
+
+    /// Incident 2026-09-25, as found on disk: SetappAgent stripped the flag
+    /// from a compressed framework binary through its symlink. Repair brings
+    /// the bytes back and leaves the binary uncompressed, so the agent's next
+    /// pass has nothing to strip; an orphan that isn't a symlink target is
+    /// simply restored.
+    #[test]
+    fn repair_restores_orphans_and_decompresses_setapp_targets() {
+        let (_dir, setapp) = crate::setapp::tests::setapp_fixture();
+        let framework_binary =
+            setapp.join("Tool.app/Contents/Frameworks/Foo.framework/Versions/A/Foo");
+        let tool = setapp.join("Tool.app/Contents/MacOS/Tool");
+        let framework_bytes = fs::read(&framework_binary).unwrap();
+        let tool_bytes = fs::read(&tool).unwrap();
+        for path in [&framework_binary, &tool] {
+            orphans::tests::compress(path);
+            orphans::tests::strip_compressed_flag(path);
+        }
+
+        let catalog = Arc::new(Catalog::open_in_memory().unwrap());
+        let root = catalog
+            .add_root(setapp.to_str().unwrap(), "setapp", &RootSettings::default())
+            .unwrap();
+        let rules = Arc::new(crate::rules::EffectiveRules::empty());
+        scanner::scan_root(&catalog, &Bus::new(), &root, &rules).unwrap();
+        let orphaned = catalog
+            .files_with_reason(root.id, EntryState::Error, ORPHANED_REASON)
+            .unwrap();
+        assert_eq!(orphaned.len(), 2, "{orphaned:?}");
+
+        let targets = SetappFolders::at(vec![setapp.clone()]).symlink_targets(&setapp);
+        let bridge = EventBridge {
+            shared: Arc::new(BridgeShared::new(1, 0, &root, &catalog, &Bus::new(), None)),
+        };
+        repair(
+            &mut applesauce::FileCompressor::new(),
+            &bridge,
+            true,
+            &orphaned,
+            &targets,
+        );
+
+        assert!(!is_compressed(&framework_binary));
+        assert_eq!(fs::read(&framework_binary).unwrap(), framework_bytes);
+        assert!(is_compressed(&tool));
+        assert_eq!(fs::read(&tool).unwrap(), tool_bytes);
+        assert_eq!(bridge.shared.errors.load(Ordering::Relaxed), 0);
+
+        assert_eq!(
+            catalog
+                .files_with_reason(root.id, EntryState::Wont, SYMLINK_TARGET_REASON)
+                .unwrap(),
+            ["Tool.app/Contents/Frameworks/Foo.framework/Versions/A/Foo"]
+        );
+        let compressed = catalog
+            .candidate_files(root.id, EntryState::Compressed)
+            .unwrap();
+        assert_eq!(compressed.len(), 1);
+        assert_eq!(compressed[0].rel_path, "Tool.app/Contents/MacOS/Tool");
     }
 
     #[test]
