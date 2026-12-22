@@ -23,7 +23,15 @@ struct TestClient {
 
 impl TestClient {
     fn connect(path: &Path) -> Self {
-        let stream = UnixStream::connect(path).expect("connect to agent");
+        // The socket file exists slightly before the agent listens on it, so
+        // wait for a connection rather than for the file.
+        let stream = (0..100)
+            .find_map(|_| {
+                UnixStream::connect(path)
+                    .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
+                    .ok()
+            })
+            .expect("connect to agent");
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -107,13 +115,6 @@ fn compress_root_over_the_wire() {
     thread::spawn(move || {
         ciderd::server::run(&server_socket, engine).unwrap();
     });
-    for _ in 0..100 {
-        if socket_path.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-
     let mut client = TestClient::connect(&socket_path);
 
     // hello + subscribe
