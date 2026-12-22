@@ -97,4 +97,55 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(state, .finished)
         XCTAssertEqual(summary.filesCompressed, 8)
     }
+
+    func testIncomingMessagesAreRouted() throws {
+        func decode(_ json: String) throws -> IncomingMessage {
+            try JSONDecoder().decode(IncomingMessage.self, from: Data(json.utf8))
+        }
+        guard case .response(7, nil) = try decode(#"{"jsonrpc":"2.0","id":7,"result":[1]}"#) else {
+            return XCTFail("success response")
+        }
+        guard
+            case .response(8, let error?) = try decode(
+                #"{"jsonrpc":"2.0","id":8,"error":{"code":-3,"message":"no"}}"#)
+        else { return XCTFail("error response") }
+        XCTAssertEqual(error.code, -3)
+        XCTAssertEqual(error.message, "no")
+        guard
+            case .event(.scanStarted(rootId: 2)) = try decode(
+                #"{"jsonrpc":"2.0","method":"event","params":{"type":"scan_started","root_id":2}}"#)
+        else { return XCTFail("event") }
+    }
+
+    func testLiveStateTracksAJobFromStartToFinish() {
+        var live = LiveState()
+        live.apply(.scanProgress(rootId: 1, filesSeen: 5000))
+        XCTAssertEqual(live.scannedFiles, [1: 5000])
+        live.apply(.fileStarted(jobId: 9, path: "/a", size: 100))
+        live.apply(.fileProgress(jobId: 9, path: "/a", done: 60, size: 100))
+        XCTAssertEqual(live.activeFiles.map(\.done), [60])
+
+        let halfway = JobProgress(filesDone: 50, filesTotal: 100, bytesDone: 1, bytesTotal: 2)
+        live.apply(.unitDone(jobId: 9, progress: halfway))
+        XCTAssertEqual(live.progress[9]?.fraction(for: .compress), 0.5)
+        XCTAssertEqual(live.progress[9]?.fraction(for: .migrate), 0.25)
+
+        live.measuring["/"] = MeasureActivity(jobId: 10, filesSeen: 1)
+        let summary = RunSummary(
+            runId: 1, filesSeen: 0, filesCompressed: 0, filesSkipped: 0, bytesLogical: 0,
+            bytesBefore: 0, bytesAfter: 0, errorCount: 0)
+        live.apply(.jobFinished(jobId: 9, state: .finished, summary: summary))
+        XCTAssertTrue(live.activeFiles.isEmpty)
+        XCTAssertTrue(live.progress.isEmpty)
+        XCTAssertEqual(live.measuring.count, 1, "another job's measurement continues")
+    }
+
+    func testLiveStateCapsActiveFiles() {
+        var live = LiveState()
+        for index in 0..<100 {
+            live.apply(.fileStarted(jobId: 1, path: "/\(index)", size: 1))
+        }
+        XCTAssertEqual(live.activeFiles.count, LiveState.maxActiveFiles)
+        XCTAssertEqual(live.activeFiles.last?.path, "/99")
+    }
 }

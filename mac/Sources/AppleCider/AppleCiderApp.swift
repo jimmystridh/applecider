@@ -9,6 +9,7 @@ struct AppleCiderApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(model.live)
                 .task { await model.connect() }
         }
 

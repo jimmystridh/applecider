@@ -4,17 +4,37 @@ import ServiceManagement
 import SwiftUI
 import UserNotifications
 
-/// One live file row in the Activity view.
-struct ActiveFile: Identifiable, Equatable {
-    let path: String
-    var done: UInt64
-    var size: UInt64
-    var id: String { path }
+/// Activity that changes many times a second while a job runs. Separate from
+/// `AppModel` so those updates don't redraw the sidebar and the file table.
+@MainActor
+final class LiveActivity: ObservableObject {
+    @Published private(set) var state = LiveState()
+
+    func apply(_ events: [AgentEvent]) {
+        update { state in events.forEach { state.apply($0) } }
+    }
+
+    func update(_ change: (inout LiveState) -> Void) {
+        var next = state
+        change(&next)
+        if next != state {
+            state = next
+        }
+    }
+}
+
+struct EntryQuery: Equatable {
+    var rootId: Int64
+    var state: EntryState?
+    var pathPrefix = ""
+
+    var isUnfiltered: Bool { state == nil && pathPrefix.isEmpty }
 }
 
 @MainActor
 final class AppModel: ObservableObject {
     let client = AgentClient()
+    let live = LiveActivity()
 
     @Published var connected = false
     @Published var connectionError: String?
@@ -22,16 +42,22 @@ final class AppModel: ObservableObject {
     @Published var roots: [Root] = []
     @Published var volumes: [VolumeStatus] = []
     @Published var jobs: [JobInfo] = []
-    @Published var systemStatus: SystemStatus?
 
     @Published var entries: [Entry] = []
-    @Published var stats: RootStats?
-    @Published var stateFilter: EntryState?
-    @Published var loadedRootId: Int64?
+    @Published private(set) var query: EntryQuery?
+    @Published private(set) var isLoadingEntries = false
+    private var nextCursor: String?
+    private var isLoadingMore = false
+    private static let pageSize = 1000
+    /// The agent's cap on one query.
+    private static let maxPageSize = 5000
+
+    var hasMoreEntries: Bool { nextCursor != nil }
+    var stats: RootStats? { query.flatMap { statsByRoot[$0.rootId] } }
 
     /// Per-root caches so switching sidebar selection never blanks the UI;
     /// fresh data replaces cached data when queries return.
-    private var entriesByRoot: [Int64: [Entry]] = [:]
+    private var firstPageByRoot: [Int64: CatalogQueryResult] = [:]
     @Published var statsByRoot: [Int64: RootStats] = [:]
     @Published var rulesByRoot: [Int64: [Rule]] = [:]
 
@@ -39,16 +65,8 @@ final class AppModel: ObservableObject {
     @Published var runErrors: [Int64: [RunErrorRecord]] = [:]
     @Published var snapshots: [SnapshotRecord] = []
 
-    @Published var activeFiles: [ActiveFile] = []
     @Published var lastFinished: (job: UInt64, state: JobState, summary: RunSummary)?
     @Published var scanningRoots: Set<Int64> = []
-
-    struct MeasureActivity: Equatable {
-        var jobId: UInt64
-        var filesSeen: UInt64
-    }
-    /// mount point → live measurement state
-    @Published var measuring: [String: MeasureActivity] = [:]
 
     var totalSavedBytes: UInt64 {
         // Root stats are fetched per selection; the dashboard sums volumes.
@@ -105,35 +123,59 @@ final class AppModel: ObservableObject {
         return service.status == .enabled
     }
 
+    private var isConnecting = false
+
     func connect() async {
+        guard !connected, !isConnecting else { return }
+        isConnecting = true
+        defer { isConnecting = false }
         registerAgentService()
         requestNotificationAuth()
         var launchedAgent = false
         for attempt in 0..<10 {
-            do {
-                try await client.connect()
-                _ = try await client.hello()
-                connected = true
-                connectionError = nil
-                await refreshAll()
-                listenForEvents()
-                return
-            } catch {
-                // First failure: the agent probably isn't running. Refresh a
-                // stale launchd registration, or else launch the copy embedded
-                // in the bundle (design M1: child-process supervision) —
-                // never both, or two agents would race for the catalog.
-                if !launchedAgent {
-                    launchedAgent = await reregisterAgentService() || launchBundledAgent()
-                }
-                connectionError = "\(error)"
-                if !launchedAgent && attempt >= 1 {
-                    break // nothing to wait for
-                }
-                try? await Task.sleep(nanoseconds: 400_000_000)
+            if await tryConnect() { return }
+            // First failure: the agent probably isn't running. Refresh a
+            // stale launchd registration, or else launch the copy embedded
+            // in the bundle (design M1: child-process supervision) —
+            // never both, or two agents would race for the catalog.
+            if !launchedAgent {
+                launchedAgent = await reregisterAgentService() || launchBundledAgent()
             }
+            if !launchedAgent && attempt >= 1 {
+                break // nothing to wait for
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
         }
-        connected = false
+    }
+
+    private func tryConnect() async -> Bool {
+        do {
+            try await client.connect()
+            _ = try await client.hello()
+            let events = try await client.events()
+            connected = true
+            connectionError = nil
+            live.update { $0 = LiveState() }
+            scanningRoots = []
+            listen(to: events)
+            await refreshAll()
+            await loadEntries()
+            return true
+        } catch {
+            connectionError = "\(error)"
+            return false
+        }
+    }
+
+    /// launchd restarts a crashed or upgraded agent by itself, so wait for
+    /// that before `connect` resorts to registering it again.
+    private func reconnect() async {
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if connected { return }
+            if !isConnecting, await tryConnect() { return }
+        }
+        await connect()
     }
 
     /// Start `Contents/MacOS/ciderd` from the app bundle. Returns false when
@@ -154,18 +196,19 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func listenForEvents() {
+    private func listen(to events: AsyncStream<[AgentEvent]>) {
         Task {
-            guard let stream = try? await client.events() else { return }
             // Batches arrive at ≤ 10 Hz regardless of how fast the agent
             // emits, so one main-actor pass handles each burst.
-            for await batch in stream {
+            for await batch in events {
+                live.apply(batch)
                 for event in batch {
                     handle(event)
                 }
             }
             connected = false
             connectionError = "Lost connection to the agent."
+            await reconnect()
         }
     }
 
@@ -173,57 +216,35 @@ final class AppModel: ObservableObject {
         switch event {
         case .scanStarted(let rootId):
             scanningRoots.insert(rootId)
-        case .scanProgress:
-            break
         case .scanFinished(let rootId, let stats):
             scanningRoots.remove(rootId)
             statsByRoot[rootId] = stats
-            if loadedRootId == rootId {
-                self.stats = stats
+            if query?.rootId == rootId {
                 Task { await self.loadEntries() }
             }
         case .jobQueued(let job):
-            jobs.append(job)
+            if !jobs.contains(where: { $0.id == job.id }) {
+                jobs.append(job)
+            }
         case .jobStateChanged(let jobId, let state):
             if let index = jobs.firstIndex(where: { $0.id == jobId }) {
                 jobs[index].state = state
             }
-        case .fileStarted(_, let path, let size):
-            activeFiles.append(ActiveFile(path: path, done: 0, size: size))
-            if activeFiles.count > 32 {
-                activeFiles.removeFirst(activeFiles.count - 32)
-            }
-        case .fileProgress(_, let path, let done, _):
-            if let index = activeFiles.firstIndex(where: { $0.path == path }) {
-                activeFiles[index].done = done
-            }
-        case .fileDone(_, let path), .fileSkipped(_, let path, _):
-            activeFiles.removeAll { $0.path == path }
-        case .jobError:
-            break
-        case .unitDone:
-            break
         case .jobFinished(let jobId, let state, let summary):
             lastFinished = (jobId, state, summary)
             notifyIfWarranted(jobId: jobId, state: state, summary: summary)
-            activeFiles.removeAll()
-            // Covers finished, cancelled, and failed measurements alike.
-            measuring = measuring.filter { $0.value.jobId != jobId }
-            // The affected root's cached stats are stale now.
-            if let job = jobs.first(where: { $0.id == jobId }), let rootId = job.rootId {
-                statsByRoot.removeValue(forKey: rootId)
-            }
+            let rootId = jobs.first { $0.id == jobId }?.rootId
             Task {
                 await self.refreshRoots()
+                if let rootId { await self.refreshStats(rootId: rootId) }
                 await self.loadEntries()
+                await self.loadHistory()
             }
-        case .measureProgress(let jobId, let mountPoint, let filesSeen):
-            measuring[mountPoint] = MeasureActivity(jobId: jobId, filesSeen: filesSeen)
-        case .volumeSnapshotTaken(let mountPoint, _):
-            measuring.removeValue(forKey: mountPoint)
+        case .volumeSnapshotTaken:
             Task { await self.refreshVolumes() }
-        case .unknown:
-            break
+        case .scanProgress, .fileStarted, .fileProgress, .fileDone, .fileSkipped, .jobError,
+            .unitDone, .measureProgress, .unknown:
+            break // LiveActivity's business, if anyone's
         }
     }
 
@@ -239,9 +260,13 @@ final class AppModel: ObservableObject {
         roots = (try? await client.listRoots()) ?? roots
         // Keep the sidebar status lines warm.
         for root in roots where statsByRoot[root.id] == nil {
-            if let result = try? await client.queryCatalog(rootId: root.id, limit: 1) {
-                statsByRoot[root.id] = result.stats
-            }
+            await refreshStats(rootId: root.id)
+        }
+    }
+
+    private func refreshStats(rootId: Int64) async {
+        if let result = try? await client.queryCatalog(rootId: rootId, limit: 1) {
+            statsByRoot[rootId] = result.stats
         }
     }
 
@@ -251,19 +276,37 @@ final class AppModel: ObservableObject {
 
     func refreshJobs() async {
         jobs = (try? await client.listJobs()) ?? jobs
-        systemStatus = try? await client.systemStatus()
     }
 
     func select(rootId: Int64?) {
-        loadedRootId = rootId
-        guard let rootId else { return } // keep caches; nothing is displayed anyway
-        // Show cached state immediately, then refresh in the background.
-        entries = entriesByRoot[rootId] ?? []
-        stats = statsByRoot[rootId]
-        Task {
-            await loadEntries()
-            await loadRules(rootId: rootId)
+        guard let rootId else {
+            query = nil // keep caches; nothing is displayed anyway
+            return
         }
+        show(EntryQuery(rootId: rootId, state: query?.state))
+        Task { await loadRules(rootId: rootId) }
+    }
+
+    func setStateFilter(_ state: EntryState?) {
+        guard var next = query, next.state != state else { return }
+        next.state = state
+        show(next)
+    }
+
+    func setPathPrefix(_ prefix: String) {
+        guard var next = query, next.pathPrefix != prefix else { return }
+        next.pathPrefix = prefix
+        show(next)
+    }
+
+    /// Display a new query: cached rows at once when there are any, fresh ones
+    /// when the agent answers.
+    private func show(_ next: EntryQuery) {
+        query = next
+        let cached = next.isUnfiltered ? firstPageByRoot[next.rootId] : nil
+        entries = cached?.entries ?? []
+        nextCursor = cached?.nextCursor
+        Task { await loadEntries() }
     }
 
     func loadRules(rootId: Int64) async {
@@ -288,10 +331,17 @@ final class AppModel: ObservableObject {
                 pattern: relPath,
                 matchKind: .path,
                 action: currentlyExcluded ? .include : .exclude))
+        // Show the change now: the rescan that confirms it can take minutes on
+        // a large location.
+        let previous = entries
+        if query?.rootId == rootId, let index = entries.firstIndex(where: { $0.relPath == relPath }) {
+            entries[index].state = currentlyExcluded ? .ready : .excluded
+            entries[index].reason = nil
+        }
         do {
-            try await client.setRules(rootId: rootId, rules: rules)
-            rulesByRoot[rootId] = rules
+            try await setRules(rootId: rootId, rules: rules)
         } catch {
+            if query?.rootId == rootId { entries = previous }
             connectionError = "\(error)"
         }
     }
@@ -310,38 +360,59 @@ final class AppModel: ObservableObject {
         runErrors[runId] = (try? await client.historyErrors(runId: runId)) ?? []
     }
 
+    /// Reload what's on screen, keeping as many rows as were already loaded so
+    /// that a refresh doesn't throw away the scroll position.
     func loadEntries() async {
-        guard let rootId = loadedRootId else { return }
+        guard let query else { return }
+        isLoadingEntries = true
+        let limit = min(max(entries.count, Self.pageSize), Self.maxPageSize)
+        let result = try? await client.queryCatalog(
+            rootId: query.rootId, prefix: query.pathPrefix.isEmpty ? nil : query.pathPrefix,
+            state: query.state, limit: UInt32(limit))
+        if let result {
+            statsByRoot[query.rootId] = result.stats
+            if query.isUnfiltered {
+                firstPageByRoot[query.rootId] = result
+            }
+        }
+        guard query == self.query else { return } // a newer query is loading
+        isLoadingEntries = false
+        guard let result else { return }
+        nextCursor = result.nextCursor
+        if entries != result.entries {
+            entries = result.entries
+        }
+    }
+
+    func loadMoreEntries() async {
+        guard let query, let cursor = nextCursor, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
         guard
             let result = try? await client.queryCatalog(
-                rootId: rootId, state: stateFilter, limit: 2000)
+                rootId: query.rootId, prefix: query.pathPrefix.isEmpty ? nil : query.pathPrefix,
+                state: query.state, cursor: cursor, limit: UInt32(Self.pageSize)),
+            query == self.query, cursor == nextCursor
         else { return }
-        if stateFilter == nil {
-            entriesByRoot[rootId] = result.entries
-        }
-        statsByRoot[rootId] = result.stats
-        if loadedRootId == rootId {
-            entries = result.entries
-            stats = result.stats
-        }
+        nextCursor = result.nextCursor
+        entries += result.entries
     }
 
     // -- actions ---------------------------------------------------------------
 
-    func addLocation(path: String) async throws {
+    func addLocation(path: String) async throws -> Root {
         let root = try await client.addRoot(path: path)
         await refreshRoots()
-        select(rootId: root.id)
+        return root
     }
 
     func removeLocation(id: Int64) async {
         try? await client.removeRoot(id: id)
-        entriesByRoot.removeValue(forKey: id)
+        firstPageByRoot.removeValue(forKey: id)
         statsByRoot.removeValue(forKey: id)
-        if loadedRootId == id {
-            loadedRootId = nil
+        if query?.rootId == id {
+            query = nil
             entries = []
-            stats = nil
         }
         await refreshRoots()
     }
@@ -407,12 +478,12 @@ final class AppModel: ObservableObject {
             return
         }
         // Immediate feedback; MeasureProgress events take over from here.
-        measuring[mountPoint] = MeasureActivity(jobId: job.id, filesSeen: 0)
+        live.update { $0.measuring[mountPoint] = MeasureActivity(jobId: job.id, filesSeen: 0) }
         await refreshJobs()
     }
 
     func cancelMeasure(mountPoint: String) async {
-        guard let activity = measuring[mountPoint] else { return }
+        guard let activity = live.state.measuring[mountPoint] else { return }
         try? await client.cancelJob(id: activity.jobId)
     }
 
@@ -421,6 +492,45 @@ final class AppModel: ObservableObject {
     }
 }
 
+private let byteFormatter: ByteCountFormatter = {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    formatter.allowsNonnumericFormatting = false
+    return formatter
+}()
+
+@MainActor
 func formatBytes(_ bytes: UInt64) -> String {
-    ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    byteFormatter.string(fromByteCount: Int64(clamping: bytes))
+}
+
+extension JobInfo {
+    var isActive: Bool { state == .queued || state == .running || state == .paused }
+}
+
+extension JobOp {
+    var activeLabel: String {
+        switch self {
+        case .compress: return "Compressing"
+        case .decompress: return "Decompressing"
+        case .migrate: return "Migrating"
+        case .measure: return "Measuring"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .compress: return "Compress"
+        case .decompress: return "Decompress"
+        case .migrate: return "Migrate"
+        case .measure: return "Measure volume"
+        }
+    }
+}
+
+extension AppModel {
+    func activeJob(rootId: Int64) -> JobInfo? {
+        let active = jobs.filter { $0.rootId == rootId && $0.isActive }
+        return active.first { $0.state != .queued } ?? active.first
+    }
 }

@@ -23,8 +23,8 @@ struct HistoryView: View {
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }
                     HStack(spacing: 14) {
-                        Text("\(run.filesCompressed) compressed")
-                        Text("\(run.filesSkipped) skipped")
+                        Text("\(run.filesCompressed.formatted()) compressed")
+                        Text("\(run.filesSkipped.formatted()) skipped")
                         Text("saved \(formatBytes(run.savedBytes))")
                         if run.errorCount > 0 {
                             Button("\(run.errorCount) errors") {
@@ -78,7 +78,7 @@ struct StatusBadge: View {
     private var color: Color {
         switch status {
         case "finished": return .green
-        case "cancelled": return .orange
+        case "cancelled", "interrupted": return .orange
         case "running": return .blue
         default: return .red
         }
@@ -90,23 +90,26 @@ struct StatusBadge: View {
 struct SavingsChart: View {
     @EnvironmentObject private var model: AppModel
 
+    /// Beyond this many points, markers merge into a smear over the line.
+    private static let maxMarkedPoints = 60
+
     private struct Point: Identifiable {
-        let id = UUID()
+        let id: Int
         let date: Date
         let savedGB: Double
         let root: String
     }
 
     private var points: [Point] {
-        model.snapshots.compactMap { snap in
-            let name = model.roots.first { $0.id == snap.rootId }?.name
-            guard let name else { return nil }
+        let names = Dictionary(uniqueKeysWithValues: model.roots.map { ($0.id, $0.name) })
+        return model.snapshots.reversed().enumerated().compactMap { index, snap in
+            guard let name = names[snap.rootId] else { return nil }
             return Point(
+                id: index,
                 date: Date(timeIntervalSince1970: TimeInterval(snap.takenAt)),
-                savedGB: Double(snap.savedBytes) / 1_073_741_824.0,
+                savedGB: Double(snap.savedBytes) / 1_000_000_000,
                 root: name)
         }
-        .sorted { $0.date < $1.date }
     }
 
     var body: some View {
@@ -118,11 +121,13 @@ struct SavingsChart: View {
                     y: .value("Saved (GB)", point.savedGB)
                 )
                 .foregroundStyle(by: .value("Location", point.root))
-                PointMark(
-                    x: .value("Time", point.date),
-                    y: .value("Saved (GB)", point.savedGB)
-                )
-                .foregroundStyle(by: .value("Location", point.root))
+                if data.count <= Self.maxMarkedPoints {
+                    PointMark(
+                        x: .value("Time", point.date),
+                        y: .value("Saved (GB)", point.savedGB)
+                    )
+                    .foregroundStyle(by: .value("Location", point.root))
+                }
             }
             .chartYAxisLabel("GB saved")
             .frame(height: 180)

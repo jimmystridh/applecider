@@ -12,6 +12,7 @@ enum SidebarSelection: Hashable {
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
     @State private var selection: SidebarSelection? = .dashboard
+    @State private var removing: Root?
 
     var body: some View {
         NavigationSplitView {
@@ -20,40 +21,20 @@ struct ContentView: View {
                     Label("Dashboard", systemImage: "gauge")
                         .tag(SidebarSelection.dashboard)
                     Label("Activity", systemImage: "clock.arrow.circlepath")
-                        .badge(model.jobs.filter { $0.state == .running || $0.state == .queued }.count)
+                        .badge(model.jobs.filter(\.isActive).count)
                         .tag(SidebarSelection.activity) // tag must be outermost or List selection ignores the row
                     Label("History", systemImage: "list.bullet.rectangle")
                         .tag(SidebarSelection.history)
                 }
                 Section("Locations") {
                     ForEach(model.roots) { root in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(root.name).fontWeight(.medium)
-                            if model.scanningRoots.contains(root.id) {
-                                Text("Scanning…").font(.caption).foregroundStyle(.secondary)
-                            } else if let stats = model.statsByRoot[root.id], stats.files > 0 {
-                                ProgressView(
-                                    value: Double(stats.compressedFiles),
-                                    total: Double(stats.files)
-                                )
-                                .controlSize(.small)
-                                Text(
-                                    "\(stats.compressedFiles * 100 / stats.files)% compressed · saved \(formatBytes(stats.savedBytes))"
-                                )
-                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                            } else {
-                                Text(root.path).font(.caption).foregroundStyle(.secondary)
-                                    .lineLimit(1).truncationMode(.middle)
-                            }
-                        }
+                        SidebarRootRow(root: root)
                         .tag(SidebarSelection.root(root.id))
                         .contextMenu {
                             Button("Compress Now") { Task { await model.compress(rootId: root.id) } }
                             Button("Rescan") { Task { await model.rescan(rootId: root.id) } }
                             Divider()
-                            Button("Remove Location", role: .destructive) {
-                                Task { await model.removeLocation(id: root.id) }
-                            }
+                            Button("Remove Location…", role: .destructive) { removing = root }
                         }
                     }
                 }
@@ -69,10 +50,14 @@ struct ContentView: View {
             }
         } detail: {
             if !model.connected, let error = model.connectionError {
-                ContentUnavailableCompat(
-                    title: "Agent not running",
-                    message:
-                        "The background agent could not be started. Outside the app bundle, start it with `cargo run -p ciderd`.\n\(error)")
+                VStack {
+                    ContentUnavailableCompat(
+                        title: "Agent not running",
+                        message:
+                            "The background agent isn't answering. Outside the app bundle, start it with `cargo run -p ciderd`.\n\(error)")
+                    Button("Try Again") { Task { await model.connect() } }
+                        .padding(.bottom, 40)
+                }
             } else if model.connected && model.roots.isEmpty {
                 WelcomeView(onAdd: addLocation)
             } else {
@@ -100,6 +85,19 @@ struct ContentView: View {
                 model.select(rootId: nil)
             }
         }
+        .confirmationDialog(
+            "Stop managing “\(removing?.name ?? "")”?",
+            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+            presenting: removing
+        ) { root in
+            Button("Remove Location", role: .destructive) {
+                Task { await model.removeLocation(id: root.id) }
+            }
+        } message: { _ in
+            Text(
+                "Its schedule, rules, and history are deleted. Your files are not touched, and compressed files stay compressed."
+            )
+        }
         .frame(minWidth: 820, minHeight: 480)
     }
 
@@ -113,8 +111,7 @@ struct ContentView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
             do {
-                try await model.addLocation(path: url.path)
-                selection = .root(model.roots.last?.id ?? 0)
+                selection = .root(try await model.addLocation(path: url.path).id)
             } catch {
                 let alert = NSAlert()
                 alert.messageText = "Can't manage this folder"
@@ -122,6 +119,111 @@ struct ContentView: View {
                 alert.runModal()
             }
         }
+    }
+}
+
+struct SidebarRootRow: View {
+    @EnvironmentObject private var model: AppModel
+    let root: Root
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(root.name).fontWeight(.medium)
+            if model.scanningRoots.contains(root.id) {
+                ScanStatus(rootId: root.id)
+            } else if let job = model.activeJob(rootId: root.id) {
+                SidebarJobStatus(job: job)
+            } else if let stats = model.statsByRoot[root.id], stats.files > 0 {
+                ProgressView(value: Double(stats.compressedFiles), total: Double(stats.files))
+                    .controlSize(.small)
+                Text(
+                    "\(stats.compressedFiles * 100 / stats.files)% compressed · saved \(formatBytes(stats.savedBytes))"
+                )
+                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            } else {
+                Text(root.path).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        }
+    }
+}
+
+struct ScanStatus: View {
+    @EnvironmentObject private var live: LiveActivity
+    let rootId: Int64
+
+    var body: some View {
+        let seen = live.state.scannedFiles[rootId]
+        Text(seen.map { "Scanning… \($0.formatted()) files" } ?? "Scanning…")
+            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+    }
+}
+
+private struct SidebarJobStatus: View {
+    @EnvironmentObject private var live: LiveActivity
+    let job: JobInfo
+
+    var body: some View {
+        let fraction = live.state.progress[job.id]?.fraction(for: job.op)
+        if let fraction {
+            ProgressView(value: fraction).controlSize(.small)
+        }
+        Text(label(fraction)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+    }
+
+    private func label(_ fraction: Double?) -> String {
+        switch job.state {
+        case .queued: return "Waiting for another job…"
+        case .paused: return "Paused"
+        default:
+            let percent = fraction.map { " \(Int($0 * 100))%" } ?? ""
+            return "\(job.op.activeLabel)…\(percent)"
+        }
+    }
+}
+
+/// One job's progress and controls, for the Activity and Location views.
+struct JobProgressRow: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var live: LiveActivity
+    let job: JobInfo
+    let title: String
+
+    var body: some View {
+        let progress = live.state.progress[job.id]
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).fontWeight(.medium)
+                Text(detail(progress)).foregroundStyle(.secondary).monospacedDigit()
+                Spacer()
+                controls
+            }
+            if let progress {
+                ProgressView(value: progress.fraction(for: job.op))
+            } else if job.state == .running {
+                ProgressView().progressViewStyle(.linear)
+            }
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        if job.state == .running {
+            Button("Pause") { Task { try? await model.client.pauseJob(id: job.id) } }
+        } else if job.state == .paused {
+            Button("Resume") { Task { try? await model.client.resumeJob(id: job.id) } }
+        }
+        Button("Cancel") { Task { try? await model.client.cancelJob(id: job.id) } }
+    }
+
+    private func detail(_ progress: JobProgress?) -> String {
+        if job.state == .queued { return "Waiting for another job…" }
+        guard let progress else {
+            return job.state == .paused ? "Paused" : "Looking for changes…"
+        }
+        let prefix = job.state == .paused ? "Paused · " : ""
+        let percent = Int(progress.fraction(for: job.op) * 100)
+        return
+            "\(prefix)\(percent)% of \(progress.filesTotal.formatted()) files (\(formatBytes(progress.bytesTotal)))"
     }
 }
 
@@ -186,6 +288,8 @@ struct LocationView: View {
     @State private var showingSettings = false
     @State private var confirmingMigrate = false
     @State private var confirmingLargeSweep = false
+    @State private var confirmingDecompress = false
+    @State private var pathPrefix = ""
 
     /// Above this many candidate files, warn about rewrite/backup cost first.
     private static let largeSweepThreshold: UInt64 = 10_000
@@ -193,6 +297,11 @@ struct LocationView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if let job = model.activeJob(rootId: root.id) {
+                JobProgressRow(job: job, title: job.op.activeLabel)
+                    .font(.callout)
+                    .padding([.horizontal, .bottom])
+            }
             Divider()
             filterBar
             table
@@ -207,6 +316,7 @@ struct LocationView: View {
                 }
             }
             .keyboardShortcut("r")
+            .disabled(model.activeJob(rootId: root.id) != nil)
             Button {
                 showingSettings = true
             } label: {
@@ -214,7 +324,7 @@ struct LocationView: View {
             }
             .help("Schedule and compression settings for this location")
             Menu {
-                Button("Decompress…") { Task { await model.decompress(rootId: root.id) } }
+                Button("Decompress…") { confirmingDecompress = true }
                 Button("Migrate to Current Algorithm…") { confirmingMigrate = true }
                 Button("Rescan") { Task { await model.rescan(rootId: root.id) } }
             } label: {
@@ -235,6 +345,19 @@ struct LocationView: View {
                 "Each compressed file is rewritten on disk. Time Machine and other backup tools will treat all of them as changed and re-copy them on the next backup."
             )
         }
+        .alert(
+            "Decompress \((model.stats?.compressedFiles ?? 0).formatted()) files?",
+            isPresented: $confirmingDecompress
+        ) {
+            Button("Decompress", role: .destructive) {
+                Task { await model.decompress(rootId: root.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "Every compressed file in this location is rewritten at full size, which takes about \(formatBytes(model.stats?.savedBytes ?? 0)) more disk space."
+            )
+        }
         .alert("Migrate compressed files?", isPresented: $confirmingMigrate) {
             Button("Migrate") { Task { await model.migrate(rootId: root.id) } }
             Button("Cancel", role: .cancel) {}
@@ -242,6 +365,12 @@ struct LocationView: View {
             Text(
                 "Every compressed file is decompressed and re-compressed with \(root.settings.algorithm.rawValue.uppercased()), one batch at a time. Free disk space is checked before each batch."
             )
+        }
+        .searchable(text: $pathPrefix, prompt: "Path starts with")
+        .task(id: pathPrefix) {
+            // Superseded by the next keystroke, which cancels this task.
+            guard (try? await Task.sleep(nanoseconds: 250_000_000)) != nil else { return }
+            model.setPathPrefix(pathPrefix)
         }
         .navigationTitle(root.name)
     }
@@ -252,6 +381,14 @@ struct LocationView: View {
                 "Schedule: \(scheduleDescription(root.settings.schedule)) · \(root.settings.algorithm.rawValue.uppercased()) · verify \(root.settings.verify ? "on" : "off")"
             )
             Spacer()
+            if !model.entries.isEmpty {
+                Text(
+                    model.hasMoreEntries
+                        ? "First \(model.entries.count.formatted()) items · scroll for more"
+                        : "\(model.entries.count.formatted()) items"
+                )
+                .monospacedDigit()
+            }
             if root.settings.schedule == .manual {
                 Button("Set up a schedule…") { showingSettings = true }
                     .buttonStyle(.link)
@@ -270,7 +407,7 @@ struct LocationView: View {
                 Text(root.path).font(.system(.callout, design: .monospaced))
                     .lineLimit(1).truncationMode(.middle)
                 if let stats = model.stats {
-                    Text("\(stats.files) files").font(.caption).foregroundStyle(.secondary)
+                    Text("\(stats.files.formatted()) files").font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer()
@@ -309,17 +446,14 @@ struct LocationView: View {
 
     private var filterBinding: Binding<EntryState?> {
         Binding(
-            get: { model.stateFilter },
-            set: { newValue in
-                model.stateFilter = newValue
-                Task { await model.loadEntries() }
-            })
+            get: { model.query?.state },
+            set: { model.setStateFilter($0) })
     }
 
     private var table: some View {
         Table(model.entries) {
             TableColumn("") { entry in
-                Toggle("", isOn: includeBinding(entry))
+                Toggle("Compress \(entry.relPath)", isOn: includeBinding(entry))
                     .toggleStyle(.checkbox)
                     .labelsHidden()
                     .help(
@@ -335,8 +469,15 @@ struct LocationView: View {
                         .font(.caption)
                     Text(entry.relPath.isEmpty ? root.name : entry.relPath)
                         .lineLimit(1).truncationMode(.middle)
+                        .help(entry.relPath)
+                }
+                .onAppear {
+                    if entry.id == model.entries.last?.id {
+                        Task { await model.loadMoreEntries() }
+                    }
                 }
             }
+            .width(min: 200, ideal: 420)
             TableColumn("Status") { entry in
                 if entry.isDir {
                     if entry.state == .excluded {
@@ -346,25 +487,37 @@ struct LocationView: View {
                     StatusChip(state: entry.state, reason: entry.reason)
                 }
             }
-            .width(140)
+            .width(115)
             TableColumn("Size") { entry in
                 if !entry.isDir {
                     Text(formatBytes(entry.size)).monospacedDigit()
                 }
             }
-            .width(90)
+            .width(70)
             TableColumn("On disk") { entry in
                 if !entry.isDir {
                     Text(formatBytes(entry.onDiskSize)).monospacedDigit()
                 }
             }
-            .width(90)
+            .width(70)
             TableColumn("Saved") { entry in
                 if !entry.isDir {
                     Text(savedPercent(entry)).monospacedDigit()
                 }
             }
-            .width(60)
+            .width(45)
+        }
+        .overlay {
+            if model.entries.isEmpty {
+                if model.isLoadingEntries {
+                    ProgressView()
+                } else {
+                    ContentUnavailableCompat(
+                        title: "Nothing to show",
+                        message: model.query?.isUnfiltered == false
+                            ? "No files match this filter." : "This location has no files yet.")
+                }
+            }
         }
     }
 
@@ -397,7 +550,7 @@ struct StatusChip: View {
         switch state {
         case .compressed: return .green
         case .ready: return .blue
-        case .wont, .excluded: return .secondary.opacity(0.8) == .secondary ? .gray : .gray
+        case .wont, .excluded: return .gray
         case .error: return .red
         }
     }
@@ -417,53 +570,42 @@ struct ActivityView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
+        let active = model.jobs.filter(\.isActive)
+        let past = model.jobs.filter { !$0.isActive }.suffix(50).reversed()
         List {
-            Section("Jobs") {
-                if model.jobs.isEmpty {
-                    Text("No jobs yet.").foregroundStyle(.secondary)
+            Section("Now") {
+                if active.isEmpty {
+                    Text("Nothing running.").foregroundStyle(.secondary)
                 }
-                ForEach(model.jobs.reversed()) { job in
-                    HStack {
-                        Text("#\(job.id) \(job.op.rawValue)")
-                        if let rootId = job.rootId,
-                            let root = model.roots.first(where: { $0.id == rootId })
-                        {
-                            Text(root.name).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text(job.state.rawValue).font(.caption).textCase(.uppercase)
-                            .foregroundStyle(.secondary)
-                        if job.state == .running {
-                            Button("Pause") { Task { try? await model.client.pauseJob(id: job.id) } }
-                            Button("Cancel") { Task { try? await model.client.cancelJob(id: job.id) } }
-                        } else if job.state == .paused {
-                            Button("Resume") { Task { try? await model.client.resumeJob(id: job.id) } }
-                            Button("Cancel") { Task { try? await model.client.cancelJob(id: job.id) } }
-                        }
-                    }
+                ForEach(active) { job in
+                    JobProgressRow(job: job, title: title(job))
                 }
             }
-            if !model.activeFiles.isEmpty {
-                Section("Compressing now") {
-                    ForEach(model.activeFiles) { file in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(file.path).font(.caption)
-                                .lineLimit(1).truncationMode(.middle)
-                            ProgressView(
-                                value: Double(min(file.done, file.size)),
-                                total: Double(max(file.size, 1)))
-                        }
-                    }
-                }
-            }
+            ActiveFilesSection()
             if let finished = model.lastFinished {
                 Section("Last run") {
                     Text(summaryLine(finished))
                 }
             }
+            if !past.isEmpty {
+                Section("Earlier") {
+                    ForEach(past) { job in
+                        HStack {
+                            Text(title(job))
+                            Spacer()
+                            StatusBadge(status: job.state.rawValue)
+                        }
+                    }
+                }
+            }
         }
         .navigationTitle("Activity")
         .task { await model.refreshJobs() }
+    }
+
+    private func title(_ job: JobInfo) -> String {
+        let root = job.rootId.flatMap { id in model.roots.first { $0.id == id }?.name }
+        return root.map { "\(job.op.label) \($0)" } ?? job.op.label
     }
 
     private func summaryLine(
@@ -472,7 +614,27 @@ struct ActivityView: View {
         let s = finished.summary
         let saved = s.bytesBefore >= s.bytesAfter ? s.bytesBefore - s.bytesAfter : 0
         return
-            "Job #\(finished.job) \(finished.state.rawValue): \(s.filesCompressed) files compressed, \(formatBytes(saved)) reclaimed, \(s.errorCount) errors"
+            "\(s.filesCompressed.formatted()) files compressed, \(formatBytes(saved)) reclaimed, \(s.errorCount.formatted()) errors"
+    }
+}
+
+private struct ActiveFilesSection: View {
+    @EnvironmentObject private var live: LiveActivity
+
+    var body: some View {
+        if !live.state.activeFiles.isEmpty {
+            Section("Files in progress") {
+                ForEach(live.state.activeFiles) { file in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(file.path).font(.caption)
+                            .lineLimit(1).truncationMode(.middle)
+                        ProgressView(
+                            value: Double(min(file.done, file.size)),
+                            total: Double(max(file.size, 1)))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -485,6 +647,22 @@ struct DashboardView: View {
         List {
             Section("Savings over time") {
                 SavingsChart()
+            }
+            Section("Locations") {
+                if model.roots.isEmpty {
+                    Text("Add a folder to get started — it stays byte-identical to every app, just smaller on disk.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.roots) { root in
+                    HStack {
+                        Text(root.name)
+                        Text(root.path).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button("Sweep Now") { Task { await model.compress(rootId: root.id) } }
+                            .disabled(model.activeJob(rootId: root.id) != nil)
+                    }
+                }
             }
             Section("Volumes") {
                 ForEach(model.volumes) { volume in
@@ -502,21 +680,6 @@ struct DashboardView: View {
                 }
                 .font(.callout)
             }
-            Section("Locations") {
-                if model.roots.isEmpty {
-                    Text("Add a folder to get started — it stays byte-identical to every app, just smaller on disk.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(model.roots) { root in
-                    HStack {
-                        Text(root.name)
-                        Text(root.path).font(.caption).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Button("Sweep Now") { Task { await model.compress(rootId: root.id) } }
-                    }
-                }
-            }
         }
         .navigationTitle("Dashboard")
         .task {
@@ -528,6 +691,7 @@ struct DashboardView: View {
 
 struct VolumeRow: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var live: LiveActivity
     let volume: VolumeStatus
 
     var body: some View {
@@ -539,7 +703,7 @@ struct VolumeRow: View {
                     Text("no compression").font(.caption).foregroundStyle(.orange)
                 }
                 Spacer()
-                if let activity = model.measuring[volume.mountPoint] {
+                if let activity = live.state.measuring[volume.mountPoint] {
                     ProgressView().controlSize(.small)
                     Text("Measuring… \(activity.filesSeen.formatted()) files")
                         .font(.caption)

@@ -162,8 +162,8 @@ public struct Entry: Codable, Equatable, Identifiable, Sendable {
     public let size: UInt64
     public let onDiskSize: UInt64
     public let mtimeNs: Int64
-    public let state: EntryState
-    public let reason: String?
+    public var state: EntryState
+    public var reason: String?
 
     public var id: String { relPath }
 

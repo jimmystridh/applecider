@@ -31,6 +31,8 @@ public actor AgentClient {
 
     private var connection: NWConnection?
     private var buffer = Data()
+    /// Bytes of `buffer` already known to hold no newline.
+    private var scannedBytes = 0
     private var nextID: UInt64 = 1
     private var pending: [UInt64: CheckedContinuation<Data, Error>] = [:]
     private var eventContinuations: [UUID: AsyncStream<[AgentEvent]>.Continuation] = [:]
@@ -44,6 +46,7 @@ public actor AgentClient {
     public init() {}
 
     public func connect(path: String = AgentClient.defaultSocketPath()) async throws {
+        reset(failingWith: AgentClientError.connectionClosed)
         let connection = NWConnection(to: .unix(path: path), using: .tcp)
         self.connection = connection
 
@@ -77,9 +80,23 @@ public actor AgentClient {
     }
 
     public func disconnect() {
+        reset(failingWith: AgentClientError.connectionClosed)
+    }
+
+    /// Drop everything tied to the current connection, so a later `connect`
+    /// starts clean and subscribes to events again.
+    private func reset(failingWith error: Error) {
         connection?.cancel()
         connection = nil
-        failAllPending(with: AgentClientError.connectionClosed)
+        subscribed = false
+        buffer.removeAll()
+        scannedBytes = 0
+        pendingEvents.removeAll()
+        failAllPending(with: error)
+        for continuation in eventContinuations.values {
+            continuation.finish()
+        }
+        eventContinuations.removeAll()
     }
 
     // -- requests -------------------------------------------------------------
@@ -97,7 +114,7 @@ public actor AgentClient {
         var data = try JSONEncoder().encode(envelope)
         data.append(0x0A)
 
-        let resultData: Data = try await withCheckedThrowingContinuation { cont in
+        let response: Data = try await withCheckedThrowingContinuation { cont in
             pending[id] = cont
             connection.send(
                 content: data,
@@ -106,7 +123,10 @@ public actor AgentClient {
                     Task { await self?.fail(id: id, with: error) }
                 })
         }
-        return try JSONDecoder().decode(T.self, from: resultData)
+        if T.self == VoidResult.self {
+            return VoidResult() as! T
+        }
+        return try JSONDecoder().decode(ResponseEnvelope<T>.self, from: response).result
     }
 
     /// Subscribe (once) and stream events for the life of the connection.
@@ -192,66 +212,63 @@ public actor AgentClient {
     // -- receive path -----------------------------------------------------------
 
     private func receiveLoop() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) {
+        guard let connection else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 18) {
             [weak self] data, _, isComplete, error in
             Task {
-                await self?.handleReceive(data: data, isComplete: isComplete, error: error)
+                await self?.handleReceive(
+                    from: connection, data: data, isComplete: isComplete, error: error)
             }
         }
     }
 
-    private func handleReceive(data: Data?, isComplete: Bool, error: NWError?) {
+    private func handleReceive(
+        from source: NWConnection, data: Data?, isComplete: Bool, error: NWError?
+    ) {
+        guard source === connection else { return } // superseded by a reconnect
         if let data, !data.isEmpty {
             buffer.append(data)
             drainLines()
         }
         if error != nil || isComplete {
-            failAllPending(with: AgentClientError.connectionClosed)
-            for continuation in eventContinuations.values {
-                continuation.finish()
-            }
-            eventContinuations.removeAll()
+            flushEvents()
+            reset(failingWith: AgentClientError.connectionClosed)
             return
         }
         receiveLoop()
     }
 
     private func drainLines() {
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let line = buffer.subdata(in: buffer.startIndex..<newline)
-            buffer.removeSubrange(buffer.startIndex...newline)
-            if !line.isEmpty {
-                route(line: line)
+        var lineStart = buffer.startIndex
+        var searchStart = buffer.startIndex + scannedBytes
+        while let newline = buffer[searchStart...].firstIndex(of: 0x0A) {
+            if newline > lineStart {
+                route(line: buffer.subdata(in: lineStart..<newline))
             }
+            lineStart = newline + 1
+            searchStart = lineStart
         }
+        buffer = lineStart == buffer.startIndex ? buffer : Data(buffer[lineStart...])
+        scannedBytes = buffer.count
     }
 
     private func route(line: Data) {
-        guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+        guard let message = try? JSONDecoder().decode(IncomingMessage.self, from: line) else {
             return
         }
-        if let id = (object["id"] as? NSNumber)?.uint64Value {
-            guard let continuation = pending.removeValue(forKey: id) else { return }
-            if let errorObject = object["error"] as? [String: Any] {
-                let code = (errorObject["code"] as? NSNumber)?.intValue ?? -1
-                let message = errorObject["message"] as? String ?? "unknown error"
-                continuation.resume(throwing: AgentClientError.rpc(code: code, message: message))
-                return
-            }
-            let result = object["result"] ?? NSNull()
-            do {
-                let data = try JSONSerialization.data(
-                    withJSONObject: result, options: [.fragmentsAllowed])
-                continuation.resume(returning: data)
-            } catch {
-                continuation.resume(throwing: AgentClientError.badResponse("\(error)"))
-            }
-        } else if object["method"] as? String == "event",
-            let params = object["params"],
-            let data = try? JSONSerialization.data(withJSONObject: params),
-            let event = try? JSONDecoder().decode(AgentEvent.self, from: data)
-        {
+        switch message {
+        case .event(let event):
             enqueueEvent(event)
+        case .response(let id, let error):
+            guard let continuation = pending.removeValue(forKey: id) else { return }
+            if let error {
+                continuation.resume(
+                    throwing: AgentClientError.rpc(code: error.code, message: error.message))
+            } else {
+                continuation.resume(returning: line)
+            }
+        case .other:
+            break
         }
     }
 
@@ -289,6 +306,39 @@ private struct RequestEnvelope<P: Encodable>: Encodable {
 }
 
 private struct EmptyParams: Encodable {}
+
+private struct ResponseEnvelope<T: Decodable>: Decodable {
+    let result: T
+}
+
+/// What a line is and who it's for. Events decode completely here; a response's
+/// result is left for its requester, which knows the type.
+enum IncomingMessage: Decodable {
+    struct RPCError: Decodable {
+        let code: Int
+        let message: String
+    }
+
+    case event(AgentEvent)
+    case response(id: UInt64, error: RPCError?)
+    case other
+
+    private enum CodingKeys: String, CodingKey {
+        case id, method, params, error
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let id = try container.decodeIfPresent(UInt64.self, forKey: .id) {
+            self = .response(
+                id: id, error: try container.decodeIfPresent(RPCError.self, forKey: .error))
+        } else if try container.decodeIfPresent(String.self, forKey: .method) == "event" {
+            self = .event(try container.decode(AgentEvent.self, forKey: .params))
+        } else {
+            self = .other
+        }
+    }
+}
 
 /// Result type for methods that return JSON null.
 public struct VoidResult: Decodable {
