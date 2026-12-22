@@ -5,14 +5,17 @@ use cider_ipc::{
     RootsUpdateParams, RpcError, RulesSetParams, RunIdParams, VolumesMeasureParams,
 };
 use serde_json::Value;
-use std::io::{BufRead, BufReader, LineWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::{fs, io, thread};
 
-type SharedWriter = Arc<Mutex<LineWriter<UnixStream>>>;
+type SharedWriter = Arc<Mutex<UnixStream>>;
+
+/// Events written to a client in one go while a job emits them in bursts.
+const EVENT_BATCH: usize = 256;
 
 /// Bind the socket and serve forever. Fails fast if another agent is live.
 pub fn run(socket_path: &Path, engine: Arc<Engine>) -> io::Result<()> {
@@ -54,7 +57,7 @@ pub fn bind(socket_path: &Path) -> io::Result<UnixListener> {
 }
 
 fn handle_client(engine: &Arc<Engine>, stream: UnixStream) -> io::Result<()> {
-    let writer: SharedWriter = Arc::new(Mutex::new(LineWriter::new(stream.try_clone()?)));
+    let writer: SharedWriter = Arc::new(Mutex::new(stream.try_clone()?));
     let reader = BufReader::new(stream);
 
     for line in reader.lines() {
@@ -194,9 +197,14 @@ fn dispatch(
             let events = engine.subscribe();
             let writer = Arc::clone(writer);
             thread::spawn(move || {
-                for event in events {
-                    let notification = Notification::event(&event);
-                    if write_json(&writer, &notification).is_err() {
+                while let Ok(first) = events.recv() {
+                    let mut lines = Vec::new();
+                    for event in std::iter::once(first).chain(events.try_iter().take(EVENT_BATCH)) {
+                        if let Err(e) = push_line(&mut lines, &Notification::event(&event)) {
+                            tracing::warn!("dropped an event that failed to serialize: {e}");
+                        }
+                    }
+                    if writer.lock().unwrap().write_all(&lines).is_err() {
                         break; // client gone; dropping the receiver unsubscribes
                     }
                 }
@@ -236,8 +244,17 @@ fn app_err(e: EngineError) -> RpcError {
 }
 
 fn write_json<T: serde::Serialize>(writer: &SharedWriter, value: &T) -> io::Result<()> {
-    let mut writer = writer.lock().unwrap();
-    serde_json::to_writer(&mut *writer, value)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
+    let mut line = Vec::new();
+    push_line(&mut line, value)?;
+    writer.lock().unwrap().write_all(&line)
+}
+
+fn push_line<T: serde::Serialize>(lines: &mut Vec<u8>, value: &T) -> io::Result<()> {
+    let start = lines.len();
+    if let Err(e) = serde_json::to_writer(&mut *lines, value) {
+        lines.truncate(start);
+        return Err(e.into());
+    }
+    lines.push(b'\n');
+    Ok(())
 }
