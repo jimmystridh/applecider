@@ -18,14 +18,14 @@ pub mod watcher;
 
 use catalog::Catalog;
 use cider_ipc::{
-    CatalogQueryParams, CatalogQueryResult, Event, Hello, JobInfo, JobOp, JobState, JobTrigger,
+    Algorithm, CatalogQueryParams, CatalogQueryResult, Event, Hello, JobInfo, JobOp, JobState, JobTrigger,
     Root, RootSettings, Rule, SystemStatus, VolumeStatus,
 };
 use events::Bus;
 use executor::JobControl;
 use rules::EffectiveRules;
 use scheduler::Gates;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,40 @@ const DENY_PREFIXES: &[&str] = &[
     "/System", "/Library", "/private", "/dev", "/bin", "/sbin", "/usr", "/cores",
 ];
 
+/// Audit retention: 90 days is plenty to diagnose an incident.
+const AUDIT_RETENTION_SECS: i64 = 90 * 24 * 3600;
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
+/// Catalog upkeep that is too slow for the startup path: clients can connect
+/// while it runs.
+fn spawn_maintenance(catalog: &Arc<Catalog>) {
+    let catalog = Arc::downgrade(catalog);
+    std::thread::Builder::new()
+        .name("cider-maintenance".into())
+        .spawn(move || {
+            while let Some(catalog) = catalog.upgrade() {
+                if let Err(e) = catalog.upgrade_indexes() {
+                    tracing::warn!("catalog index upgrade failed: {e}");
+                }
+                match catalog.prune_audit(AUDIT_RETENTION_SECS) {
+                    Ok(0) => {}
+                    Ok(pruned) => tracing::info!("dropped {pruned} expired audit rows"),
+                    Err(e) => tracing::warn!("audit pruning failed: {e}"),
+                }
+                drop(catalog);
+                std::thread::sleep(MAINTENANCE_INTERVAL);
+            }
+        })
+        .expect("spawn maintenance thread");
+}
+
+/// Whether files judged incompressible under `old` deserve another try.
+fn compression_changed(old: &RootSettings, new: &RootSettings) -> bool {
+    old.algorithm != new.algorithm
+        || old.min_ratio != new.min_ratio
+        || (new.algorithm == Algorithm::Zlib && old.zlib_level != new.zlib_level)
+}
+
 struct JobRecord {
     info: JobInfo,
     control: Arc<JobControl>,
@@ -83,8 +117,9 @@ pub struct Engine {
     jobs: Mutex<Vec<JobRecord>>,
     job_tx: crossbeam_channel::Sender<u64>,
     next_job_id: AtomicU64,
-    /// Roots with a scan in flight; shared with scan threads by Arc.
-    scanning: Arc<Mutex<HashSet<i64>>>,
+    /// Roots with a scan in flight, and whether another was requested since it
+    /// started; shared with scan threads by Arc.
+    scanning: Arc<Mutex<HashMap<i64, bool>>>,
     /// FSEvents change tracker (agent only; None until `enable_watching`).
     watcher: Mutex<Option<Arc<watcher::RootWatcher>>>,
 }
@@ -106,8 +141,6 @@ impl Engine {
                 tracing::info!("closed {orphaned} run(s) interrupted by a previous shutdown");
             }
         }
-        // Audit retention: 90 days is plenty to diagnose an incident.
-        let _ = catalog.prune_audit(90 * 24 * 3600);
         // Safety-policy catch-up: rows scanned under an older policy may
         // still be Ready inside now-protected paths; neutralize them before
         // any job can plan from them.
@@ -137,13 +170,15 @@ impl Engine {
             }
         }
         let (job_tx, job_rx) = crossbeam_channel::unbounded();
+        let catalog = Arc::new(catalog);
+        spawn_maintenance(&catalog);
         let engine = Arc::new(Engine {
-            catalog: Arc::new(catalog),
+            catalog,
             bus: Bus::new(),
             jobs: Mutex::new(Vec::new()),
             job_tx,
             next_job_id: AtomicU64::new(1),
-            scanning: Arc::new(Mutex::new(HashSet::new())),
+            scanning: Arc::new(Mutex::new(HashMap::new())),
             watcher: Mutex::new(None),
         });
         let worker = Arc::clone(&engine);
@@ -267,8 +302,14 @@ impl Engine {
         settings: Option<RootSettings>,
         paused: Option<bool>,
     ) -> EngineResult<Root> {
+        let previous = self.catalog.get_root(root_id)?;
         self.catalog
             .update_root(root_id, settings.as_ref(), paused)?;
+        if let (Some(previous), Some(settings)) = (previous, settings) {
+            if compression_changed(&previous.settings, &settings) {
+                self.catalog.retry_incompressible(root_id)?;
+            }
+        }
         self.catalog
             .get_root(root_id)?
             .ok_or_else(|| EngineError::Invalid(format!("no root {root_id}")))
@@ -284,6 +325,9 @@ impl Engine {
     pub fn rules_set(&self, root_id: i64, rules: &[Rule]) -> EngineResult<()> {
         EffectiveRules::new(rules)
             .map_err(|e| EngineError::Invalid(format!("invalid glob pattern: {e}")))?;
+        if self.catalog.get_rules(root_id)? == rules {
+            return Ok(()); // saving other settings must not cost a full rescan
+        }
         self.catalog.set_rules(root_id, rules)?;
         if let Some(root) = self.catalog.get_root(root_id)? {
             self.spawn_rescan(root);
@@ -313,26 +357,39 @@ impl Engine {
     }
 
     fn spawn_rescan(&self, root: Root) {
-        // One concurrent scan per root.
-        if !self.scanning.lock().unwrap().insert(root.id) {
-            return;
+        // One concurrent scan per root. A request made during a scan runs
+        // after it: the scan may have started with outdated rules.
+        {
+            let mut scanning = self.scanning.lock().unwrap();
+            if let Some(requested_again) = scanning.get_mut(&root.id) {
+                *requested_again = true;
+                return;
+            }
+            scanning.insert(root.id, false);
         }
         let catalog = Arc::clone(&self.catalog);
         let bus = self.bus.clone();
         let scanning = Arc::clone(&self.scanning);
         let watcher = self.current_watcher();
-        std::thread::spawn(move || {
+        std::thread::spawn(move || loop {
             let stored = catalog.get_rules(root.id).unwrap_or_default();
             let rules = rules::effective_for(Path::new(&root.path), &stored);
             match scanner::scan_root(&catalog, &bus, &root, &Arc::new(rules)) {
                 Ok(_) => {
-                    if let Some(watcher) = watcher {
+                    if let Some(watcher) = &watcher {
                         watcher.mark_baseline(root.id);
                     }
                 }
                 Err(e) => tracing::warn!("scan of {} failed: {e}", root.path),
             }
-            scanning.lock().unwrap().remove(&root.id);
+            let mut scanning = scanning.lock().unwrap();
+            match scanning.get_mut(&root.id) {
+                Some(requested_again) if *requested_again => *requested_again = false,
+                _ => {
+                    scanning.remove(&root.id);
+                    return;
+                }
+            }
         });
     }
 
@@ -672,6 +729,33 @@ mod tests {
                 "{path} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn only_compression_settings_reopen_incompressible_files() {
+        let old = RootSettings::default();
+        let rescheduled = RootSettings {
+            schedule: cider_ipc::Schedule::Continuous,
+            verify: !old.verify,
+            zlib_level: old.zlib_level + 1, // unused by the default LZFSE
+            ..old
+        };
+        assert!(!compression_changed(&old, &rescheduled));
+        let zlib = RootSettings {
+            algorithm: Algorithm::Zlib,
+            ..old
+        };
+        assert!(compression_changed(&old, &zlib));
+        let stronger = RootSettings {
+            zlib_level: zlib.zlib_level + 1,
+            ..zlib
+        };
+        assert!(compression_changed(&zlib, &stronger));
+        let laxer = RootSettings {
+            min_ratio: 0.99,
+            ..old
+        };
+        assert!(compression_changed(&old, &laxer));
     }
 
     /// Incident regression: protected paths (and their descendants, and

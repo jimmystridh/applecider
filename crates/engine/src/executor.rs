@@ -3,7 +3,7 @@
 //! implements the applesauce Progress/Task traits, feeding the UI event
 //! stream and writing library verdicts back into the catalog.
 
-use crate::catalog::{now_nanos, AuditRow, Catalog};
+use crate::catalog::{now_nanos, AuditRow, Catalog, INCOMPRESSIBLE_REASON};
 use crate::events::Bus;
 use crate::orphans::{self, ORPHANED_REASON};
 use crate::planner::{self, WorkUnit};
@@ -355,7 +355,7 @@ impl ApTask for FileTask {
         self.shared.mark_entry(
             path,
             EntryState::Wont,
-            Some("not compressible enough (minimum ratio)"),
+            Some(INCOMPRESSIBLE_REASON),
         );
         self.shared.bus.publish(Event::FileSkipped {
             job_id: self.shared.job_id,
@@ -574,14 +574,24 @@ pub fn execute(
         // Migration needs exact per-unit byte accounting for the free-space
         // preflight, so it always uses explicit file batches.
         JobOp::Migrate => planner::plan_file_batches(&root_path, &candidates, &rules, quiet_cutoff),
-        _ => planner::plan(
-            &root_path,
-            &candidates,
-            &rules,
-            &protected,
-            &symlink_targets,
-            quiet_cutoff,
-        ),
+        _ => {
+            let incompressible = if op == JobOp::Compress {
+                catalog
+                    .incompressible_by_top_dir(root.id)
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            planner::plan(
+                &root_path,
+                &candidates,
+                &rules,
+                &protected,
+                &symlink_targets,
+                &incompressible,
+                quiet_cutoff,
+            )
+        }
     };
 
     // Incremental sweeps that found nothing to do finish quietly — no run
@@ -1157,6 +1167,64 @@ mod tests {
             .unwrap();
         assert_eq!(compressed.len(), 1);
         assert_eq!(compressed[0].rel_path, "Tool.app/Contents/MacOS/Tool");
+    }
+
+    /// Nightly sweeps used to re-read every incompressible file: each scan
+    /// overwrote the library's verdict with "ready".
+    #[test]
+    fn second_sweep_skips_known_incompressible_files() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        })
+        .take(64 * 1024)
+        .collect();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        for name in ["sub/one.bin", "sub/two.bin", "top.bin"] {
+            fs::write(dir.path().join(name), &noise).unwrap();
+        }
+
+        let catalog = Arc::new(Catalog::open_in_memory().unwrap());
+        let settings = RootSettings {
+            quiet_window_secs: 0,
+            ..Default::default()
+        };
+        let root = catalog
+            .add_root(dir.path().to_str().unwrap(), "n", &settings)
+            .unwrap();
+        let sweep = |job_id| {
+            let bus = Bus::new();
+            let events = bus.subscribe();
+            let control = Arc::new(JobControl::default());
+            let (state, _) = execute(
+                &catalog,
+                &bus,
+                job_id,
+                JobOp::Compress,
+                JobTrigger::Schedule,
+                &root,
+                None,
+                &control,
+            );
+            assert_eq!(state, JobState::Finished);
+            events
+                .try_iter()
+                .filter(|e| matches!(e, Event::FileStarted { .. }))
+                .count()
+        };
+
+        assert_eq!(sweep(1), 3);
+        assert_eq!(catalog.root_stats(root.id).unwrap().wont_files, 3);
+        assert_eq!(sweep(2), 0);
+
+        // One new file next to them must not drag them back in.
+        fs::write(dir.path().join("sub/new.txt"), vec![b'a'; 64 * 1024]).unwrap();
+        assert_eq!(sweep(3), 1);
+        assert_eq!(catalog.root_stats(root.id).unwrap().wont_files, 3);
     }
 
     #[test]

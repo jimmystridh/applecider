@@ -23,10 +23,18 @@ const PROGRESS_EVERY: u64 = 5000;
 /// Largest file the decmpfs format can represent (applesauce skips at u32::MAX).
 const MAX_COMPRESSIBLE: u64 = u32::MAX as u64;
 
-/// Why a walk entry was excluded by the safety layer (jwalk client state).
+/// Why a walk entry was excluded by the safety layer.
 const SAFETY_NONE: u8 = 0;
 const SAFETY_PROTECTED: u8 = 1;
 const SAFETY_DB_MARKER: u8 = 2;
+
+/// Filled in on jwalk's worker threads, so directories are stat'ed in
+/// parallel instead of one file at a time by the consumer.
+#[derive(Debug, Default)]
+struct WalkState {
+    safety: u8,
+    metadata: Option<Metadata>,
+}
 
 pub const DB_MARKER_REASON: &str = "inside a live database directory (LevelDB/SQLite markers)";
 
@@ -159,24 +167,28 @@ fn walk_into(
     } else {
         Some(protected.clone())
     };
-    let walker = jwalk::WalkDirGeneric::<((), u8)>::new(walk_path).process_read_dir(
+    let walker = jwalk::WalkDirGeneric::<((), WalkState)>::new(walk_path).process_read_dir(
         move |_depth, _dir_path, _state, entries| {
             let has_db_markers = entries.iter().flatten().any(|entry| {
                 !entry.file_type().is_dir() && is_db_marker(&entry.file_name().to_string_lossy())
             });
             for entry in entries.iter_mut().flatten() {
                 if has_db_markers {
-                    entry.client_state = SAFETY_DB_MARKER;
+                    entry.client_state.safety = SAFETY_DB_MARKER;
                 }
                 if let Some(protected) = &walk_protected {
                     if protected.is_protected(&entry.path()) {
-                        entry.client_state = SAFETY_PROTECTED;
+                        entry.client_state.safety = SAFETY_PROTECTED;
                     }
                 }
-                if entry.file_type().is_dir() {
+                let file_type = entry.file_type();
+                if file_type.is_dir() || file_type.is_file() {
+                    entry.client_state.metadata = entry.metadata().ok();
+                }
+                if file_type.is_dir() {
                     let user_pruned = rel_of(&prune_root, &entry.path())
                         .is_some_and(|rel| walk_rules.prune_dir(&rel));
-                    if user_pruned || entry.client_state != SAFETY_NONE {
+                    if user_pruned || entry.client_state.safety != SAFETY_NONE {
                         // Keep the dir row (it shows as Excluded) but don't
                         // descend into it.
                         entry.read_children_path = None;
@@ -202,13 +214,13 @@ fn walk_into(
         if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
             continue;
         }
-        let safety = entry.client_state;
+        let safety = entry.client_state.safety;
         let safety_reason = match safety {
             SAFETY_PROTECTED => Some(PROTECTED_REASON),
             SAFETY_DB_MARKER => Some(DB_MARKER_REASON),
             _ => None,
         };
-        let Ok(metadata) = entry.metadata() else {
+        let Some(metadata) = entry.client_state.metadata else {
             continue;
         };
 
@@ -436,46 +448,46 @@ pub fn refresh_files<'a>(
     rel_paths: impl IntoIterator<Item = &'a str>,
 ) {
     let root_path = Path::new(&root.path);
-    for rel in rel_paths {
-        let path = abs_path(root_path, rel);
-        let Ok(metadata) = path.symlink_metadata() else {
-            continue; // gone; next full scan prunes it
-        };
-        if metadata.st_flags() & libc::UF_COMPRESSED != 0 {
-            let _ = catalog.update_entry_state(
-                root.id,
-                rel,
-                EntryState::Compressed,
-                None,
-                Some(on_disk_size(&metadata)),
-            );
-        }
-    }
+    let compressed: Vec<(String, u64)> = rel_paths
+        .into_iter()
+        .filter_map(|rel| {
+            // A missing file is pruned by the next full scan.
+            let metadata = abs_path(root_path, rel).symlink_metadata().ok()?;
+            compressed_size(&metadata).map(|size| (rel.to_owned(), size))
+        })
+        .collect();
+    record_compressed(catalog, root, &compressed);
 }
 
 /// Re-stat every file under a directory work unit.
 pub fn refresh_subtree(catalog: &Catalog, root: &Root, dir: &Path) {
     let root_path = Path::new(&root.path);
+    let mut batch: Vec<(String, u64)> = Vec::new();
     for entry in jwalk::WalkDir::new(dir).into_iter().flatten() {
         if !entry.file_type().is_file() {
             continue;
         }
-        let path = entry.path();
-        let Some(rel) = rel_of(root_path, &path) else {
+        let Some(rel) = rel_of(root_path, &entry.path()) else {
             continue;
         };
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if metadata.st_flags() & libc::UF_COMPRESSED != 0 {
-            let _ = catalog.update_entry_state(
-                root.id,
-                &rel,
-                EntryState::Compressed,
-                None,
-                Some(on_disk_size(&metadata)),
-            );
+        if let Some(size) = entry.metadata().ok().as_ref().and_then(compressed_size) {
+            batch.push((rel, size));
         }
+        if batch.len() >= UPSERT_BATCH {
+            record_compressed(catalog, root, &batch);
+            batch.clear();
+        }
+    }
+    record_compressed(catalog, root, &batch);
+}
+
+fn compressed_size(metadata: &Metadata) -> Option<u64> {
+    (metadata.st_flags() & libc::UF_COMPRESSED != 0).then(|| on_disk_size(metadata))
+}
+
+fn record_compressed(catalog: &Catalog, root: &Root, files: &[(String, u64)]) {
+    if let Err(e) = catalog.mark_compressed(root.id, files) {
+        tracing::warn!("catalog refresh failed ({} files): {e}", files.len());
     }
 }
 

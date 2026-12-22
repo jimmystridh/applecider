@@ -11,7 +11,7 @@ use crate::protected::ProtectedPaths;
 use crate::rules::EffectiveRules;
 use crate::scanner::abs_path;
 use crate::setapp::SymlinkTargets;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub const FILE_BATCH_SIZE: usize = 1000;
@@ -95,12 +95,18 @@ pub struct Plan {
 /// ever becomes a candidate): a directory unit hands the whole subtree to the
 /// library's own walker, so a subtree containing either must never be
 /// dispatched as a directory.
+///
+/// `incompressible` counts the files per top-level directory already known not
+/// to shrink. The walker would try them all again, so a directory where they
+/// outnumber the real candidates is dispatched as file batches, giving up
+/// folder-mtime preservation for it.
 pub fn plan(
     root_path: &Path,
     candidates: &[CandidateFile],
     rules: &EffectiveRules,
     protected: &ProtectedPaths,
     symlink_targets: &SymlinkTargets,
+    incompressible: &HashMap<String, u64>,
     quiet_cutoff_ns: i64,
 ) -> Plan {
     let mut plan = Plan::default();
@@ -135,6 +141,7 @@ pub fn plan(
             && !has_stragglers
             && !rules.touches_subtree(segment)
             && eligible.len() <= DIR_UNIT_MAX_FILES
+            && incompressible.get(segment).copied().unwrap_or(0) <= eligible.len() as u64
             && protected.within(&root_path.join(segment)).is_empty()
             && !symlink_targets.any_within(&root_path.join(segment));
 
@@ -179,6 +186,31 @@ mod tests {
     }
 
     #[test]
+    fn mostly_incompressible_subtree_never_becomes_dir_unit() {
+        let candidates = vec![
+            candidate("docs/new.txt", 10, 100),
+            candidate("photos/new.txt", 10, 100),
+        ];
+        let incompressible = HashMap::from([("docs".to_owned(), 1), ("photos".to_owned(), 500)]);
+        let plan = plan(
+            Path::new("/root"),
+            &candidates,
+            &EffectiveRules::empty(),
+            &test_protected(),
+            &SymlinkTargets::default(),
+            &incompressible,
+            1000,
+        );
+        assert_eq!(
+            plan.units,
+            vec![
+                WorkUnit::Dir(PathBuf::from("/root/docs")),
+                WorkUnit::Files(vec![PathBuf::from("/root/photos/new.txt")]),
+            ]
+        );
+    }
+
+    #[test]
     fn protected_subtree_never_becomes_dir_unit() {
         // Home = /root, so /root/Library/... are protected paths. A clean
         // candidate group under Library must still dispatch as file batches:
@@ -194,6 +226,7 @@ mod tests {
             &EffectiveRules::empty(),
             &protected,
             &SymlinkTargets::default(),
+            &HashMap::new(),
             1000,
         );
         assert_eq!(
@@ -224,6 +257,7 @@ mod tests {
             &EffectiveRules::empty(),
             &test_protected(),
             &targets,
+            &HashMap::new(),
             1000,
         );
         assert_eq!(
@@ -251,6 +285,7 @@ mod tests {
             &EffectiveRules::empty(),
             &test_protected(),
             &SymlinkTargets::default(),
+            &HashMap::new(),
             1000,
         );
         assert_eq!(plan.files_total, 3);
@@ -282,6 +317,7 @@ mod tests {
             &rules,
             &test_protected(),
             &SymlinkTargets::default(),
+            &HashMap::new(),
             1000,
         );
         assert_eq!(
@@ -305,6 +341,7 @@ mod tests {
             &EffectiveRules::empty(),
             &test_protected(),
             &SymlinkTargets::default(),
+            &HashMap::new(),
             1000,
         );
         // hot.txt is inside the quiet window: skip it, and don't dispatch the
@@ -325,6 +362,7 @@ mod tests {
             &EffectiveRules::empty(),
             &test_protected(),
             &SymlinkTargets::default(),
+            &HashMap::new(),
             1000,
         );
         assert!(plan.units.is_empty());
@@ -342,6 +380,7 @@ mod tests {
             &EffectiveRules::empty(),
             &test_protected(),
             &SymlinkTargets::default(),
+            &HashMap::new(),
             1000,
         );
         assert_eq!(plan.units.len(), 3); // 1000 + 1000 + 500
@@ -357,6 +396,7 @@ mod tests {
             &EffectiveRules::empty(),
             &test_protected(),
             &SymlinkTargets::default(),
+            &HashMap::new(),
             1000,
         );
         assert_eq!(
