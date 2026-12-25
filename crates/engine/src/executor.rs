@@ -575,7 +575,10 @@ pub fn execute(
         // preflight, so it always uses explicit file batches.
         JobOp::Migrate => planner::plan_file_batches(&root_path, &candidates, &rules, quiet_cutoff),
         _ => {
-            let incompressible = if op == JobOp::Compress {
+            let count_by_directory = op == JobOp::Compress
+                && !candidates.is_empty()
+                && rules.allows_directory_units();
+            let incompressible = if count_by_directory {
                 catalog
                     .incompressible_by_top_dir(root.id)
                     .unwrap_or_default()

@@ -104,11 +104,16 @@ impl EffectiveRules {
         })
     }
 
+    /// Globs require explicit file batches in every subtree.
+    pub(crate) fn allows_directory_units(&self) -> bool {
+        !self.has_globs
+    }
+
     /// True when any rule could affect paths under `rel_prefix` — used by the
     /// planner to decide whether a subtree can be dispatched as a whole
     /// directory unit.
     pub fn touches_subtree(&self, rel_prefix: &str) -> bool {
-        if self.has_globs {
+        if !self.allows_directory_units() {
             return true;
         }
         let rel_prefix = normalize(rel_prefix);

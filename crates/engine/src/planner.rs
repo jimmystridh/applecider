@@ -300,6 +300,31 @@ mod tests {
     }
 
     #[test]
+    fn builtin_globs_make_directory_counts_irrelevant() {
+        let root = Path::new("/root");
+        let rules = crate::rules::effective_for(root, &[]);
+        assert!(!rules.allows_directory_units());
+        assert!(EffectiveRules::empty().allows_directory_units());
+
+        let candidates = [candidate("docs/new.txt", 10, 100)];
+        for counts in [HashMap::new(), HashMap::from([("docs".into(), 500)])] {
+            let plan = plan(
+                root,
+                &candidates,
+                &rules,
+                &test_protected(),
+                &SymlinkTargets::default(),
+                &counts,
+                1000,
+            );
+            assert_eq!(
+                plan.units,
+                vec![WorkUnit::Files(vec![root.join("docs/new.txt")])]
+            );
+        }
+    }
+
+    #[test]
     fn rules_force_file_batches() {
         let rules = EffectiveRules::new(&[Rule {
             pattern: "proj/skip.txt".into(),
