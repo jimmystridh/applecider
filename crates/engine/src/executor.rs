@@ -403,7 +403,7 @@ fn kind_of(algorithm: Algorithm) -> Kind {
 /// reaches the library. Dropped paths are recorded in the catalog and
 /// surfaced as skips. Returns None when nothing in the unit may proceed.
 fn sanitize_unit(
-    unit: &WorkUnit,
+    unit: WorkUnit,
     protected: &ProtectedPaths,
     symlink_targets: &SymlinkTargets,
     shared: &Arc<BridgeShared>,
@@ -426,7 +426,7 @@ fn sanitize_unit(
     let drop_target = |path: &Path| report_dropped(path, EntryState::Wont, SYMLINK_TARGET_REASON);
 
     match unit {
-        WorkUnit::Dir(dir) => {
+        WorkUnit::Dir(ref dir) => {
             if protected.is_protected(dir) || !protected.within(dir).is_empty() {
                 drop_protected(dir);
                 None
@@ -437,25 +437,25 @@ fn sanitize_unit(
                     .for_each(drop_target);
                 None
             } else {
-                Some(unit.clone())
+                Some(unit)
             }
         }
-        WorkUnit::Files(paths) => {
-            let (kept, dropped): (Vec<&PathBuf>, Vec<&PathBuf>) =
-                paths.iter().partition(|p| !protected.is_protected(p));
-            for path in dropped {
-                drop_protected(path);
-            }
-            let (kept, dropped): (Vec<&PathBuf>, Vec<&PathBuf>) =
-                kept.into_iter().partition(|p| !symlink_targets.contains(p));
-            for path in dropped {
-                drop_target(path);
-            }
-            if kept.is_empty() {
-                None
-            } else {
-                Some(WorkUnit::Files(kept.into_iter().cloned().collect()))
-            }
+        WorkUnit::Files(mut paths) => {
+            paths.retain(|path| {
+                if protected.is_protected(path) {
+                    drop_protected(path);
+                    return false;
+                }
+                true
+            });
+            paths.retain(|path| {
+                if symlink_targets.contains(path) {
+                    drop_target(path);
+                    return false;
+                }
+                true
+            });
+            (!paths.is_empty()).then_some(WorkUnit::Files(paths))
         }
     }
 }
@@ -594,6 +594,8 @@ pub fn execute(
         }
     };
 
+    drop(candidates);
+
     // Incremental sweeps that found nothing to do finish quietly — no run
     // record, no snapshot — so continuous mode doesn't fill History with
     // zero-file runs (its own compression writes re-dirty watched dirs once).
@@ -665,7 +667,7 @@ pub fn execute(
         repair_bridge.shared.flush_audit();
     }
 
-    for unit in &plan.units {
+    for unit in plan.units {
         if !control.checkpoint() {
             cancelled = true;
             break;
@@ -1047,7 +1049,7 @@ mod tests {
         );
         let ok = PathBuf::from("/root/Documents/fine.txt");
         let unit = WorkUnit::Files(vec![chrome.clone(), ok.clone()]);
-        let sanitized = sanitize_unit(&unit, &protected, &SymlinkTargets::default(), &shared).expect("kept paths remain");
+        let sanitized = sanitize_unit(unit, &protected, &SymlinkTargets::default(), &shared).expect("kept paths remain");
         assert_eq!(sanitized, WorkUnit::Files(vec![ok]));
         assert_eq!(shared.skipped.load(Ordering::Relaxed), 1);
         // The drop left an audit row with the protected-skip reason.
@@ -1064,15 +1066,44 @@ mod tests {
 
         // A directory unit containing a protected path is refused whole.
         let unit = WorkUnit::Dir(PathBuf::from("/root/Library"));
-        assert!(sanitize_unit(&unit, &protected, &SymlinkTargets::default(), &shared).is_none());
+        assert!(sanitize_unit(unit, &protected, &SymlinkTargets::default(), &shared).is_none());
 
         // Fully protected file batch → nothing to do.
         let unit = WorkUnit::Files(vec![chrome]);
-        assert!(sanitize_unit(&unit, &protected, &SymlinkTargets::default(), &shared).is_none());
+        assert!(sanitize_unit(unit, &protected, &SymlinkTargets::default(), &shared).is_none());
 
         // Untouched units pass through unchanged.
         let unit = WorkUnit::Dir(PathBuf::from("/root/Documents"));
-        assert_eq!(sanitize_unit(&unit, &protected, &SymlinkTargets::default(), &shared), Some(unit));
+        assert_eq!(sanitize_unit(unit.clone(), &protected, &SymlinkTargets::default(), &shared), Some(unit));
+    }
+
+    #[test]
+    fn sanitize_unit_reuses_paths_and_reports_each_exclusion_once() {
+        let catalog = Arc::new(Catalog::open_in_memory().unwrap());
+        let root = catalog
+            .add_root("/root", "r", &RootSettings::default())
+            .unwrap();
+        let shared = Arc::new(BridgeShared::new(9, 0, &root, &catalog, &Bus::new(), None));
+        let protected = ProtectedPaths::from_home(Path::new("/root"));
+        let target = PathBuf::from("/root/Setapp/Tool");
+        let chrome = PathBuf::from("/root/Library/Application Support/Google/Chrome/History");
+        let targets = SymlinkTargets::from([target.clone(), chrome.clone()]);
+        let first = PathBuf::from("/root/first");
+        let last = PathBuf::from("/root/last");
+        let paths = vec![target, first.clone(), chrome, last.clone()];
+        let buffer = paths.as_ptr();
+        let first_name = paths[1].as_os_str().as_encoded_bytes().as_ptr();
+        let unit = sanitize_unit(WorkUnit::Files(paths), &protected, &targets, &shared);
+        let Some(WorkUnit::Files(kept)) = unit else {
+            panic!("expected both ordinary files");
+        };
+        assert_eq!(kept, [first, last]);
+        assert_eq!(kept.as_ptr(), buffer);
+        assert_eq!(kept[0].as_os_str().as_encoded_bytes().as_ptr(), first_name);
+        let audit = shared.audit.lock().unwrap();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].reason.as_deref(), Some(PROTECTED_REASON));
+        assert_eq!(audit[1].reason.as_deref(), Some(SYMLINK_TARGET_REASON));
     }
 
     #[test]
@@ -1090,15 +1121,15 @@ mod tests {
         let tool = PathBuf::from("/root/Setapp/Tool.app/Contents/MacOS/Tool");
         let unit = WorkUnit::Files(vec![target, tool.clone()]);
         assert_eq!(
-            sanitize_unit(&unit, &protected, &targets, &shared),
+            sanitize_unit(unit, &protected, &targets, &shared),
             Some(WorkUnit::Files(vec![tool]))
         );
         // The library's walker must never be handed a directory holding one.
         let unit = WorkUnit::Dir(PathBuf::from("/root/Setapp"));
-        assert!(sanitize_unit(&unit, &protected, &targets, &shared).is_none());
+        assert!(sanitize_unit(unit, &protected, &targets, &shared).is_none());
         let unit = WorkUnit::Dir(PathBuf::from("/root/Other.app"));
         assert_eq!(
-            sanitize_unit(&unit, &protected, &targets, &shared),
+            sanitize_unit(unit.clone(), &protected, &targets, &shared),
             Some(unit)
         );
 
